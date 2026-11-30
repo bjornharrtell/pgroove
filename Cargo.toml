@@ -11,7 +11,7 @@ license = "MIT"
 [workspace.dependencies]
 anyhow = "1"
 env_logger = "0.11"
-gpui-kit = { version = "0.11.0", default-features = false, features = ["component", "assets", "tree-sitter-sql"] }
+gpui-kit = { version = "0.12.0", default-features = false, features = ["gpui-pre", "component", "assets", "tree-sitter-sql"] }
 log = "0.4"
 pgroove-core = { path = "crates/pgroove-core" }
 pgroove-ui = { path = "crates/pgroove-ui" }
@@ -22,7 +22,7 @@ tokio-postgres = "0.7"
 # code runs several times slower (measured ~3 fps vs ~22 fps on a text-heavy view).
 [profile.dev.package]
 resvg = { opt-level = 3 }
-rustybuzz = { opt-level = 3 }
+harfrust = { opt-level = 3 }
 taffy = { opt-level = 3 }
 ttf-parser = { opt-level = 3 }
 smol = { opt-level = 3 }
