@@ -11,7 +11,12 @@ use crate::workspace::Workspace;
 
 impl Workspace {
     /// Runs a palette command; query commands act on the active (or a new) query tab.
-    fn run_command(&mut self, cmd: PaletteCommand, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn run_command(
+        &mut self,
+        cmd: PaletteCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         use PaletteCommand::*;
         match cmd {
             NewQuery => {

@@ -27,6 +27,9 @@ mod title_bar;
 mod updates;
 mod workspace;
 
+#[cfg(test)]
+mod ui_tests;
+
 pub use workspace::Workspace;
 
 use gpui_kit::{App, KeyBinding};

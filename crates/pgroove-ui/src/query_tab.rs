@@ -1240,6 +1240,18 @@ impl Render for QueryTab {
 }
 
 #[cfg(test)]
+impl QueryTab {
+    /// For window tests: whether a run is in progress, its error, and the rows loaded.
+    pub(crate) fn test_state(&self) -> (bool, Option<String>, usize) {
+        let error = match &self.run {
+            RunState::Failed(e) => Some(e.clone()),
+            _ => None,
+        };
+        (self.run == RunState::Running, error, self.loaded)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::{format_limit, one_line, split_result};
     use pgroove_core::query::QueryError;

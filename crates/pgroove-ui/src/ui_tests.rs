@@ -1,0 +1,335 @@
+//! Headless window tests: the real workspace, rendered and driven through its commands.
+
+use std::sync::Arc;
+
+use gpui_kit::test::TestWindowExt;
+use std::time::Duration;
+
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext, Bounds, Entity, TestAppContext, WindowBounds, WindowOptions,
+    point, px, size,
+};
+use pgroove_core::data::TableRef;
+use pgroove_core::history::{History, Snippets};
+use pgroove_core::secrets::MemoryStore;
+use pgroove_core::session::SessionState;
+use pgroove_core::settings::Settings;
+use pgroove_core::{ConnectionProfile, ProfileStore};
+
+use crate::palette::PaletteCommand;
+use crate::sessions::SessionStatus;
+use crate::tabs::TabKind;
+use crate::workspace::{Startup, Workspace};
+
+struct Fixture {
+    window: AnyWindowHandle,
+    ws: Entity<Workspace>,
+    _dir: tempfile::TempDir,
+}
+
+/// Settings that keep a test off the network and away from the user's files.
+fn quiet_settings() -> Settings {
+    Settings {
+        check_for_updates: false,
+        dbeaver_import_offered: true,
+        ..Default::default()
+    }
+}
+
+fn open(cx: &mut TestAppContext, profiles: Vec<ConnectionProfile>) -> Fixture {
+    // Database work runs on tokio threads and wakes UI tasks from there.
+    cx.executor().allow_parking();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = ProfileStore::load(dir.path().join("connections.toml")).unwrap();
+    for p in profiles {
+        store.upsert(None, p).unwrap();
+    }
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    let settings = quiet_settings();
+    let (window, ws) = cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::install(cx);
+        crate::theme::apply(&settings, None, cx);
+        crate::init(cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: point(px(0.), px(0.)),
+                size: size(px(1280.), px(800.)),
+            })),
+            ..Default::default()
+        };
+        let (window, ws) = gpui_kit::open_window(options, cx, |window, cx| {
+            cx.new(|cx| {
+                Workspace::new(
+                    store,
+                    Arc::new(MemoryStore::default()),
+                    runtime,
+                    Startup {
+                        session: SessionState::default(),
+                        session_path: None,
+                        settings,
+                        settings_path: None,
+                    },
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("open test window");
+        (window, ws)
+    });
+    // The workspace loads the user's history and snippets; keep tests from writing them.
+    cx.read(|cx| {
+        let ws = ws.read(cx);
+        *ws.history.lock().unwrap() = History::in_memory();
+        *ws.snippets.lock().unwrap() = Snippets::in_memory();
+    });
+    let mut f = Fixture {
+        window,
+        ws,
+        _dir: dir,
+    };
+    f.frame(cx);
+    f
+}
+
+impl Fixture {
+    fn frame(&mut self, cx: &mut TestAppContext) {
+        cx.update_window(self.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn command(&mut self, cx: &mut TestAppContext, cmd: PaletteCommand) {
+        let ws = self.ws.clone();
+        cx.update_window(self.window, |_, window, cx| {
+            ws.update(cx, |ws, cx| ws.run_command(cmd, window, cx))
+        })
+        .unwrap();
+        self.frame(cx);
+    }
+
+    /// Runs `f` on the workspace inside the window, then renders.
+    fn with<R>(
+        &mut self,
+        cx: &mut TestAppContext,
+        f: impl FnOnce(&mut Workspace, &mut gpui_kit::Window, &mut gpui_kit::Context<Workspace>) -> R,
+    ) -> R {
+        let ws = self.ws.clone();
+        let r = cx
+            .update_window(self.window, |_, window, cx| {
+                ws.update(cx, |ws, cx| f(ws, window, cx))
+            })
+            .unwrap();
+        self.frame(cx);
+        r
+    }
+
+    fn read<R>(&self, cx: &mut TestAppContext, f: impl FnOnce(&Workspace, &App) -> R) -> R {
+        cx.read(|cx| f(self.ws.read(cx), cx))
+    }
+
+    /// Renders until `done` holds; database work runs on tokio threads, outside the
+    /// test executor, so this waits in real time.
+    fn wait(
+        &mut self,
+        cx: &mut TestAppContext,
+        what: &str,
+        done: impl Fn(&Workspace, &App) -> bool,
+    ) {
+        for _ in 0..1000 {
+            self.frame(cx);
+            if self.read(cx, &done) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    fn active_query(&self, cx: &mut TestAppContext) -> Entity<crate::query_tab::QueryTab> {
+        self.read(cx, |ws, _| ws.active_query())
+            .expect("a query tab")
+    }
+
+    fn query_idle(&mut self, cx: &mut TestAppContext) -> (Option<String>, usize) {
+        let q = self.active_query(cx);
+        self.wait(cx, "the query to finish", |_, cx| {
+            !q.read(cx).test_state().0
+        });
+        let (_, error, rows) = cx.read(|cx| q.read(cx).test_state());
+        (error, rows)
+    }
+
+    fn set_sql(&mut self, cx: &mut TestAppContext, sql: &str) {
+        let q = self.active_query(cx);
+        let sql = sql.to_string();
+        cx.update_window(self.window, |_, window, cx| {
+            q.update(cx, |q, cx| q.set_text(&sql, window, cx))
+        })
+        .unwrap();
+        self.frame(cx);
+    }
+
+    fn tab_kinds(&self, cx: &mut TestAppContext) -> Vec<&'static str> {
+        self.read(cx, |ws, _| {
+            ws.tabs
+                .iter()
+                .map(|t| match t {
+                    TabKind::Query(..) => "query",
+                    TabKind::Activity(..) => "activity",
+                    TabKind::Table(..) => "table",
+                    TabKind::Settings(_) => "settings",
+                })
+                .collect()
+        })
+    }
+}
+
+fn profile(name: &str, port: u16) -> ConnectionProfile {
+    ConnectionProfile {
+        name: name.into(),
+        host: "127.0.0.1".into(),
+        port,
+        user: "postgres".into(),
+        database: "postgres".into(),
+        ..Default::default()
+    }
+}
+
+/// The server from `PGROOVE_TEST_PG=host:port:user:password:db`, with its password.
+fn live_profile() -> Option<(ConnectionProfile, String)> {
+    let spec = std::env::var("PGROOVE_TEST_PG").ok()?;
+    let f: Vec<&str> = spec.splitn(5, ':').collect();
+    let p = ConnectionProfile {
+        name: "live".into(),
+        host: f[0].into(),
+        port: f[1].parse().unwrap(),
+        user: f[2].into(),
+        database: f[4].into(),
+        ..Default::default()
+    };
+    Some((p, f[3].to_string()))
+}
+
+#[gpui_kit::test]
+fn commands_open_tabs_and_dialogs(cx: &mut TestAppContext) {
+    let mut grouped = profile("grouped", 1);
+    grouped.group = "Team".into();
+    let mut f = open(cx, vec![profile("plain", 1), grouped]);
+    assert_eq!(f.tab_kinds(cx), ["query"]);
+
+    f.command(cx, PaletteCommand::NewQuery);
+    f.command(cx, PaletteCommand::OpenSettings);
+    f.command(cx, PaletteCommand::OpenSettings);
+    assert_eq!(f.tab_kinds(cx), ["query", "query", "settings"]);
+
+    // Query commands fall back to a query tab when the settings tab is in front.
+    f.command(cx, PaletteCommand::ShowHistory);
+    f.command(cx, PaletteCommand::ShowSnippets);
+    f.set_sql(cx, "select 1 from t where a=1");
+    f.command(cx, PaletteCommand::FormatSql);
+    assert_eq!(f.query_idle(cx), (None, 0));
+    f.command(cx, PaletteCommand::RunQuery);
+    let not_connected = Some("Connect to a database first.".to_string());
+    assert_eq!(f.query_idle(cx), (not_connected, 0));
+    f.command(cx, PaletteCommand::RunScript);
+    f.command(cx, PaletteCommand::ExplainQuery);
+    f.command(cx, PaletteCommand::NewConnection);
+    f.with(cx, |ws, window, cx| ws.open_palette(window, cx));
+
+    // Without a session these do nothing.
+    f.command(cx, PaletteCommand::OpenActivity);
+    f.command(cx, PaletteCommand::Disconnect);
+    f.command(cx, PaletteCommand::RefreshTree);
+    assert_eq!(f.tab_kinds(cx), ["query", "query", "settings"]);
+}
+
+#[gpui_kit::test]
+fn read_only_mode_toggles(cx: &mut TestAppContext) {
+    let mut f = open(cx, Vec::new());
+    let read_only =
+        |cx: &mut TestAppContext| cx.read(|cx| cx.global::<crate::mode::ReadOnlyMode>().0);
+    assert!(read_only(cx));
+    f.command(cx, PaletteCommand::ToggleReadOnly);
+    assert!(!read_only(cx));
+    f.command(cx, PaletteCommand::ToggleReadOnly);
+    assert!(read_only(cx));
+}
+
+#[gpui_kit::test]
+fn a_refused_connection_shows_as_failed(cx: &mut TestAppContext) {
+    // Port 1 on loopback refuses at once.
+    let mut f = open(cx, vec![profile("down", 1)]);
+    f.command(cx, PaletteCommand::Connect("down".into()));
+    f.wait(cx, "the connection to fail", |ws, _| {
+        ws.sessions
+            .iter()
+            .any(|s| matches!(s.status, SessionStatus::Failed(_)))
+    });
+    f.command(cx, PaletteCommand::Disconnect);
+    assert!(f.read(cx, |ws, _| ws.sessions.is_empty()));
+}
+
+/// Runs against a live server when `PGROOVE_TEST_PG` is set.
+#[gpui_kit::test]
+fn a_live_session_browses_and_queries(cx: &mut TestAppContext) {
+    let Some((p, password)) = live_profile() else {
+        return;
+    };
+    let mut f = open(cx, vec![p.clone()]);
+    if !password.is_empty() {
+        f.read(cx, |ws, _| ws.secrets.set(&p.name, &password))
+            .unwrap();
+    }
+    f.command(cx, PaletteCommand::Connect(p.name.clone()));
+    f.wait(cx, "the session to connect", |ws, _| {
+        ws.sessions.iter().any(|s| s.client.is_some())
+    });
+    let (sid, client) = f.read(cx, |ws, _| {
+        let s = &ws.sessions[0];
+        (s.id, s.client.clone().unwrap())
+    });
+    // Sessions start read-only; the setup lifts that for its own statements only.
+    f.read(cx, |ws, _| ws.runtime.clone()).block_on(async {
+        for sql in [
+            "set default_transaction_read_only = off",
+            "create schema if not exists pgroove_ui_t; \
+             drop table if exists pgroove_ui_t.items; \
+             create table pgroove_ui_t.items (id int primary key, name text); \
+             insert into pgroove_ui_t.items select g, 'n' || g from generate_series(1, 30) g",
+            "set default_transaction_read_only = on",
+        ] {
+            client.batch_execute(sql).await.unwrap();
+        }
+    });
+    f.command(cx, PaletteCommand::RefreshTree);
+
+    // A query tab bound to the session runs a statement, a script and a plan.
+    f.set_sql(cx, "select * from pgroove_ui_t.items order by id");
+    f.command(cx, PaletteCommand::RunQuery);
+    assert_eq!(f.query_idle(cx), (None, 30));
+    f.command(cx, PaletteCommand::ExplainQuery);
+    assert_eq!(f.query_idle(cx).0, None);
+    f.set_sql(cx, "select 1; select nope");
+    f.command(cx, PaletteCommand::RunScript);
+    assert!(f.query_idle(cx).0.is_some());
+
+    // Table data, structure and server activity open as tabs.
+    let table = TableRef::new("pgroove_ui_t", "items");
+    f.with(cx, |ws, window, cx| {
+        ws.open_table(sid, table.clone(), window, cx)
+    });
+    f.with(cx, |ws, window, cx| {
+        ws.open_structure(sid, table, window, cx)
+    });
+    f.command(cx, PaletteCommand::OpenActivity);
+    for _ in 0..20 {
+        f.frame(cx);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(f.tab_kinds(cx), ["query", "table", "activity"]);
+
+    f.command(cx, PaletteCommand::Disconnect);
+    assert!(f.read(cx, |ws, _| ws.sessions.is_empty()));
+}
