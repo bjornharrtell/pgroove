@@ -65,6 +65,25 @@ fn binding(name: &str, keystroke: &str, cx: &App) -> Option<KeyBinding> {
 
 gpui_kit::actions!(app, [Quit, CloseWindow]);
 
+/// Waits for the main window to open. Logs the outcome and quits the app when
+/// the window fails to open. Resolves to whether the window opened.
+pub fn finish_opening<T: 'static>(
+    opened: gpui_kit::Task<anyhow::Result<T>>,
+    cx: &mut App,
+) -> gpui_kit::Task<bool> {
+    cx.spawn(async move |cx| match opened.await {
+        Ok(_) => {
+            log::info!("pgroove started");
+            true
+        }
+        Err(err) => {
+            log::error!("failed to open window: {err:#}");
+            cx.update(|cx| cx.quit());
+            false
+        }
+    })
+}
+
 /// Registers key bindings (defaults plus the user's `keybindings.toml`); call once at startup.
 pub fn init(cx: &mut App) {
     cx.set_global(mode::ReadOnlyMode(true));

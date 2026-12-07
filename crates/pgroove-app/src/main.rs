@@ -49,7 +49,7 @@ fn main() -> anyhow::Result<()> {
                 app_id: Some(pgroove_core::integrate::APP_ID.into()),
                 ..TitleBar::window_options()
             };
-            gpui_kit::open_window(options, cx, move |window, cx| {
+            let opened = gpui_kit::open_window(options, cx, move |window, cx| {
                 window
                     .observe_window_appearance(|window, cx| {
                         pgroove_ui::theme::system_changed(window, cx)
@@ -70,9 +70,8 @@ fn main() -> anyhow::Result<()> {
                         cx,
                     )
                 })
-            })
-            .expect("failed to open window");
-            log::info!("pgroove started");
+            });
+            pgroove_ui::finish_opening(opened, cx).detach();
         });
     // History and snippets are written in the background; wait for them now.
     pgroove_core::history::flush_all();

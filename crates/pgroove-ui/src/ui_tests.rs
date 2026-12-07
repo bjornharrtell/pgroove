@@ -46,7 +46,7 @@ fn open(cx: &mut TestAppContext, profiles: Vec<ConnectionProfile>) -> Fixture {
     }
     let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
     let settings = quiet_settings();
-    let (window, ws) = cx.update(|cx| {
+    let opened = cx.update(|cx| {
         gpui_kit::init(cx);
         crate::theme::install(cx);
         crate::theme::apply(&settings, None, cx);
@@ -58,7 +58,7 @@ fn open(cx: &mut TestAppContext, profiles: Vec<ConnectionProfile>) -> Fixture {
             })),
             ..Default::default()
         };
-        let (window, ws) = gpui_kit::open_window(options, cx, |window, cx| {
+        gpui_kit::open_window(options, cx, move |window, cx| {
             cx.new(|cx| {
                 Workspace::new(
                     store,
@@ -75,9 +75,12 @@ fn open(cx: &mut TestAppContext, profiles: Vec<ConnectionProfile>) -> Fixture {
                 )
             })
         })
-        .expect("open test window");
-        (window, ws)
     });
+    // The window opens on a later turn of the loop.
+    let (window, ws) = cx
+        .foreground_executor()
+        .block_test(opened)
+        .expect("open test window");
     // The workspace loads the user's history and snippets; keep tests from writing them.
     cx.read(|cx| {
         let ws = ws.read(cx);
@@ -332,4 +335,17 @@ fn a_live_session_browses_and_queries(cx: &mut TestAppContext) {
 
     f.command(cx, PaletteCommand::Disconnect);
     assert!(f.read(cx, |ws, _| ws.sessions.is_empty()));
+}
+
+#[gpui_kit::test]
+fn opening_reports_whether_the_window_opened(cx: &mut TestAppContext) {
+    let ok = cx.update(|cx| crate::finish_opening(gpui_kit::Task::ready(Ok(())), cx));
+    assert!(cx.foreground_executor().block_test(ok));
+    let failed = cx.update(|cx| {
+        crate::finish_opening::<()>(
+            gpui_kit::Task::ready(Err(anyhow::anyhow!("no display"))),
+            cx,
+        )
+    });
+    assert!(!cx.foreground_executor().block_test(failed));
 }
