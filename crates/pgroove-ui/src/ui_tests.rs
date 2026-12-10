@@ -349,3 +349,57 @@ fn opening_reports_whether_the_window_opened(cx: &mut TestAppContext) {
     });
     assert!(!cx.foreground_executor().block_test(failed));
 }
+
+/// A point in the empty stretch of the title bar, left of the palette button.
+fn title_gap(window: &mut gpui_kit::Window) -> gpui_kit::Point<gpui_kit::Pixels> {
+    let palette = window.find("palette").bounds();
+    gpui_kit::point(palette.origin.x - gpui_kit::px(60.), palette.center().y)
+}
+
+/// The test window leaves moving and zooming unimplemented, so reaching either panics.
+fn reaches_the_window(f: impl FnOnce()) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err()
+}
+
+#[gpui_kit::test]
+fn dragging_the_empty_title_bar_moves_the_window(cx: &mut TestAppContext) {
+    let mut f = open(cx, vec![]);
+    f.frame(cx);
+    assert!(reaches_the_window(|| {
+        cx.update_window(f.window, |_, window, cx| {
+            let from = title_gap(window);
+            let to = from + gpui_kit::point(gpui_kit::px(40.), gpui_kit::px(0.));
+            window.drag(from, to, cx);
+        })
+        .unwrap();
+    }));
+}
+
+/// Only Linux zooms from the app; elsewhere the platform handles the double click.
+#[cfg(target_os = "linux")]
+#[gpui_kit::test]
+fn double_clicking_the_empty_title_bar_zooms_the_window(cx: &mut TestAppContext) {
+    let f = open(cx, vec![]);
+    let mut window = gpui_kit::VisualTestContext::from_window(f.window, cx);
+    let position = window.update(|window, cx| {
+        window.render_frame(cx);
+        title_gap(window)
+    });
+    assert!(reaches_the_window(|| {
+        for click_count in 1..=2 {
+            window.simulate_event(gpui_kit::MouseDownEvent {
+                position,
+                button: gpui_kit::MouseButton::Left,
+                modifiers: Default::default(),
+                click_count,
+                first_mouse: false,
+            });
+            window.simulate_event(gpui_kit::MouseUpEvent {
+                position,
+                button: gpui_kit::MouseButton::Left,
+                modifiers: Default::default(),
+                click_count,
+            });
+        }
+    }));
+}

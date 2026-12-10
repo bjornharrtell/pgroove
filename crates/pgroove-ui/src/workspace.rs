@@ -548,6 +548,8 @@ impl Workspace {
         crate::title_bar::title_bar(
             h_flex()
                 .w_full()
+                // The drag area below takes its height from this row.
+                .h_full()
                 .gap_3()
                 .items_center()
                 .child(
