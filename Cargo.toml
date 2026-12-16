@@ -11,7 +11,7 @@ license = "MIT"
 [workspace.dependencies]
 anyhow = "1"
 env_logger = "0.11"
-gpui-kit = { version = "0.13.0", default-features = false, features = ["gpui-pre", "component", "assets", "tree-sitter-sql"] }
+gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-pre", "component", "assets", "tree-sitter-sql"] }
 log = "0.4"
 pgroove-core = { path = "crates/pgroove-core" }
 pgroove-ui = { path = "crates/pgroove-ui" }
@@ -26,10 +26,10 @@ harfrust = { opt-level = 3 }
 taffy = { opt-level = 3 }
 ttf-parser = { opt-level = 3 }
 smol = { opt-level = 3 }
-gpui-pre = { opt-level = 3 }
-gpui-pre-platform = { opt-level = 3 }
-gpui-pre-sum-tree = { opt-level = 3 }
-gpui-pre-wgpu = { opt-level = 3 }
+gpui = { opt-level = 3 }
+gpui_platform = { opt-level = 3 }
+gpui_sum_tree = { opt-level = 3 }
+gpui_renderer_wgpu = { opt-level = 3 }
 gpui-base = { opt-level = 3 }
 gpui-component = { opt-level = 3 }
 cosmic-text = { opt-level = 3 }
