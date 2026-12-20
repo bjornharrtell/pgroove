@@ -136,7 +136,13 @@ impl Workspace {
         let secrets = self.secrets.clone();
         let read_only = cx.global::<ReadOnlyMode>().0;
         let task = self.runtime.spawn(async move {
-            let pw = secrets.get(&profile.name)?;
+            let pw = match secrets.get(&profile.name) {
+                Ok(pw) => pw,
+                Err(e) => {
+                    log::warn!("credential store unavailable for {}: {e:#}", profile.name);
+                    None
+                }
+            };
             let (client, version) = connect(&profile, pw.as_deref()).await?;
             pgroove_core::edit::set_read_only(&client, read_only).await?;
             anyhow::Ok((client, version))

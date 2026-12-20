@@ -1,4 +1,4 @@
-//! Application title bar: drag area, content, and a subtle close button.
+//! Application title bar: drag area, content, and window control buttons.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -43,24 +43,90 @@ impl Render for DragState {
     }
 }
 
-/// The close button: small, rounded, with a faint highlight on hover.
-fn close_button(cx: &App) -> impl IntoElement {
+#[derive(Clone, Copy)]
+enum WindowButton {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+impl WindowButton {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Minimize => "window-minimize",
+            Self::Maximize => "window-maximize",
+            Self::Close => "window-close",
+        }
+    }
+
+    fn icon(self, maximized: bool) -> IconName {
+        match self {
+            Self::Minimize => IconName::WindowMinimize,
+            Self::Maximize if maximized => IconName::WindowRestore,
+            Self::Maximize => IconName::WindowMaximize,
+            Self::Close => IconName::WindowClose,
+        }
+    }
+
+    fn control_area(self) -> WindowControlArea {
+        match self {
+            Self::Minimize => WindowControlArea::Min,
+            Self::Maximize => WindowControlArea::Max,
+            Self::Close => WindowControlArea::Close,
+        }
+    }
+}
+
+/// A single subtle, rounded window control button.
+fn window_button(button: WindowButton, maximized: bool, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
     let hover = theme.foreground.opacity(0.08);
     let color = theme.muted_foreground;
     div()
-        .id("window-close")
+        .id(button.id())
         .flex()
         .items_center()
         .justify_center()
         .size(px(24.))
-        .mx_2()
         .rounded(px(6.))
         .text_color(color)
         .cursor_pointer()
         .hover(move |d| d.bg(hover))
-        .child(Icon::new(IconName::X).size_3p5())
-        .on_click(|_, window, _| window.remove_window())
+        .child(Icon::new(button.icon(maximized)).size_3p5())
+        .when(cfg!(target_os = "windows"), |d| {
+            d.window_control_area(button.control_area())
+        })
+        .when(cfg!(target_os = "linux"), |d| {
+            d.on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                match button {
+                    WindowButton::Minimize => window.minimize_window(),
+                    WindowButton::Maximize => window.zoom_window(),
+                    WindowButton::Close => window.remove_window(),
+                }
+            })
+        })
+}
+
+/// Window control buttons (minimize, maximize/restore, close) respecting compositor support.
+fn window_controls(window: &Window, cx: &App) -> impl IntoElement {
+    let supported = window.window_controls();
+    let maximized = window.is_maximized();
+    h_flex()
+        .gap_1()
+        .mr_2()
+        .flex_shrink_0()
+        .when(supported.minimize, |d| {
+            d.child(window_button(WindowButton::Minimize, maximized, cx))
+        })
+        .when(supported.maximize, |d| {
+            d.child(window_button(WindowButton::Maximize, maximized, cx))
+        })
+        .child(window_button(WindowButton::Close, maximized, cx))
 }
 
 /// A part of the title bar that drags the window and, on Linux, zooms it on a double click.
@@ -145,15 +211,38 @@ pub fn title_bar(
         // native title bar is hidden. macOS keeps its native window buttons.
         .when(
             cfg!(target_os = "windows") || (client_decorated && cfg!(target_os = "linux")),
-            |d| d.child(close_button(cx)),
+            |d| d.child(window_controls(window, cx)),
         )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{TINT, bar_style, tinted};
-    use gpui_kit::{Rgba, rgb};
+    use super::{TINT, WindowButton, bar_style, tinted};
+    use gpui_kit::assets::IconName;
+    use gpui_kit::{Rgba, WindowControlArea, rgb};
     use pgroove_core::ProfileColor;
+
+    #[test]
+    fn window_button_metadata() {
+        assert_eq!(WindowButton::Minimize.id(), "window-minimize");
+        assert_eq!(WindowButton::Maximize.id(), "window-maximize");
+        assert_eq!(WindowButton::Close.id(), "window-close");
+
+        assert_eq!(WindowButton::Minimize.icon(false), IconName::WindowMinimize);
+        assert_eq!(WindowButton::Maximize.icon(false), IconName::WindowMaximize);
+        assert_eq!(WindowButton::Maximize.icon(true), IconName::WindowRestore);
+        assert_eq!(WindowButton::Close.icon(false), IconName::WindowClose);
+
+        assert_eq!(
+            WindowButton::Minimize.control_area(),
+            WindowControlArea::Min
+        );
+        assert_eq!(
+            WindowButton::Maximize.control_area(),
+            WindowControlArea::Max
+        );
+        assert_eq!(WindowButton::Close.control_area(), WindowControlArea::Close);
+    }
 
     fn luminance(c: Rgba) -> f32 {
         let lin = |v: f32| {

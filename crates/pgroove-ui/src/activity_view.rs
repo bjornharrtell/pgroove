@@ -256,6 +256,7 @@ impl Render for ActivityView {
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
             );
         let actions = current.pid_column().map(|_| {
+            let has_selection = self.selected_pid(cx).is_some();
             h_flex()
                 .gap_2()
                 .px_3()
@@ -268,8 +269,13 @@ impl Render for ActivityView {
                     Button::new("cancel-query")
                         .outline()
                         .xsmall()
+                        .disabled(!has_selection)
                         .label("Cancel query")
-                        .tooltip("Select a row first")
+                        .tooltip(if has_selection {
+                            "Cancel the selected session's running query"
+                        } else {
+                            "Select a session row first"
+                        })
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.confirm(Action::Cancel, window, cx)
                         })),
@@ -278,7 +284,13 @@ impl Render for ActivityView {
                     Button::new("terminate")
                         .outline()
                         .xsmall()
+                        .disabled(!has_selection)
                         .label("Terminate session")
+                        .tooltip(if has_selection {
+                            "Terminate the selected session and close its connection"
+                        } else {
+                            "Select a session row first"
+                        })
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.confirm(Action::Terminate, window, cx)
                         })),

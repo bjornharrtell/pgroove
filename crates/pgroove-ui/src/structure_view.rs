@@ -146,14 +146,7 @@ impl Render for StructureView {
         };
         let mono = theme.mono_font_family.clone();
 
-        let summary = format!(
-            "{} · {} total (table {}, indexes {}) · {} rows",
-            st.kind.label(),
-            structure::format_bytes(st.stats.total_bytes),
-            structure::format_bytes(st.stats.table_bytes),
-            structure::format_bytes(st.stats.index_bytes),
-            structure::format_rows(st.stats.estimated_rows),
-        );
+        let summary = stats_summary(st.kind.label(), &st.stats);
 
         let columns = st.columns.iter().enumerate().fold(
             section("Columns", Some(st.columns.len()), border, muted).child(
@@ -162,9 +155,9 @@ impl Render for StructureView {
                     .text_xs()
                     .text_color(muted)
                     .child(div().w(px(180.)).flex_shrink_0().child("Name"))
-                    .child(div().w(px(160.)).flex_shrink_0().child("Type"))
-                    .child(div().w(px(150.)).flex_shrink_0().child("Flags"))
-                    .child(div().w(px(220.)).flex_shrink_0().child("Default"))
+                    .child(div().w(px(210.)).flex_shrink_0().child("Type"))
+                    .child(div().w(px(120.)).flex_shrink_0().child("Flags"))
+                    .child(div().w(px(250.)).flex_shrink_0().child("Default"))
                     .child(div().flex_1().child("Comment")),
             ),
             |sec, (i, c)| {
@@ -185,14 +178,14 @@ impl Render for StructureView {
                         .gap_3()
                         .text_sm()
                         .child(clip(("col-name", i), Some(180.), &c.name))
-                        .child(clip(("col-type", i), Some(160.), &c.data_type).text_color(muted))
+                        .child(clip(("col-type", i), Some(210.), &c.data_type).text_color(muted))
                         .child(
-                            clip(("col-flags", i), Some(150.), flags.join(", ")).text_color(muted),
+                            clip(("col-flags", i), Some(120.), flags.join(", ")).text_color(muted),
                         )
                         .child(
                             clip(
                                 ("col-default", i),
-                                Some(220.),
+                                Some(250.),
                                 c.default
                                     .clone()
                                     .filter(|_| !c.generated)
@@ -327,9 +320,24 @@ impl Render for StructureView {
     }
 }
 
+fn stats_summary(kind: &str, stats: &structure::Stats) -> String {
+    let rows = if stats.estimated_rows < 0. {
+        structure::format_rows(stats.estimated_rows)
+    } else {
+        format!("{} rows", structure::format_rows(stats.estimated_rows))
+    };
+    format!(
+        "{kind} · {} total (table {}, indexes {}) · {rows}",
+        structure::format_bytes(stats.total_bytes),
+        structure::format_bytes(stats.table_bytes),
+        structure::format_bytes(stats.index_bytes),
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::single_line;
+    use super::{single_line, stats_summary};
+    use pgroove_core::structure::Stats;
 
     #[test]
     fn comments_collapse_to_one_line() {
@@ -340,5 +348,27 @@ mod tests {
         assert_eq!(single_line("  padded  "), "padded");
         assert_eq!(single_line("\n\n"), "");
         assert_eq!(single_line("plain"), "plain");
+    }
+
+    #[test]
+    fn stats_summary_omits_rows_word_when_not_analyzed() {
+        let base = Stats {
+            total_bytes: 98_304,
+            table_bytes: 49_152,
+            index_bytes: 49_152,
+            estimated_rows: -1.0,
+        };
+        assert_eq!(
+            stats_summary("table", &base),
+            "table · 96.0 KiB total (table 48.0 KiB, indexes 48.0 KiB) · not analyzed"
+        );
+        let analyzed = Stats {
+            estimated_rows: 50.0,
+            ..base
+        };
+        assert_eq!(
+            stats_summary("table", &analyzed),
+            "table · 96.0 KiB total (table 48.0 KiB, indexes 48.0 KiB) · ~50 rows"
+        );
     }
 }

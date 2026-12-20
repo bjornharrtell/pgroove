@@ -1120,9 +1120,11 @@ impl Render for QueryTab {
                             .xsmall()
                             .icon(IconName::Play)
                             .label("Run")
-                            .tooltip(
-                                "Run the selection, or the statement at the cursor (Ctrl+Enter)",
-                            )
+                            .tooltip(if cfg!(target_os = "macos") {
+                                "Run the selection, or the statement at the cursor (Cmd+Enter)"
+                            } else {
+                                "Run the selection, or the statement at the cursor (Ctrl+Enter)"
+                            })
                             .loading(self.run == RunState::Running)
                             .on_click(cx.listener(|this, _, _, cx| this.run_query(cx))),
                     )
@@ -1164,6 +1166,7 @@ impl Render for QueryTab {
                         Button::new("cancel")
                             .ghost()
                             .xsmall()
+                            .disabled(self.run != RunState::Running)
                             .label("Cancel")
                             .tooltip("Cancel the running statement (Esc)")
                             .on_click(cx.listener(|this, _, _, cx| this.cancel_query(cx))),

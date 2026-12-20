@@ -461,6 +461,7 @@ impl TableView {
                 Button::new("review")
                     .outline()
                     .xsmall()
+                    .disabled(pending == 0)
                     .label(format!("Review changes ({pending})"))
                     .on_click(cx.listener(|this, _, window, cx| this.open_review(window, cx))),
             )
@@ -468,6 +469,7 @@ impl TableView {
                 Button::new("discard")
                     .ghost()
                     .xsmall()
+                    .disabled(pending == 0)
                     .label("Discard")
                     .on_click(cx.listener(|this, _, _, cx| this.discard(cx))),
             )

@@ -189,8 +189,7 @@ impl Workspace {
             })
             .collect();
         let next_query = tabs.len() + 1;
-        let tree_filter = cx
-            .new(|cx| InputState::new(window, cx).placeholder("Search tables, views, functions…"));
+        let tree_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter objects…"));
         cx.subscribe(&tree_filter, |this, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.apply_tree_filter(cx);
@@ -576,6 +575,7 @@ impl Workspace {
                     Button::new("activity")
                         .ghost()
                         .xsmall()
+                        .disabled(focused.is_none())
                         .icon(IconName::Activity)
                         .label("Activity")
                         .tooltip(
@@ -601,7 +601,11 @@ impl Workspace {
                         .outline()
                         .small()
                         .icon(IconName::Search)
-                        .label("Command palette · Ctrl+K")
+                        .label(if cfg!(target_os = "macos") {
+                            "Command palette · Cmd+K"
+                        } else {
+                            "Command palette · Ctrl+K"
+                        })
                         .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx))),
                 ),
             accent,

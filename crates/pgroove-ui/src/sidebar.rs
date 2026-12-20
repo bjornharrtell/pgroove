@@ -906,13 +906,14 @@ impl Workspace {
                             }
                             SidebarItem::Note(m) => div()
                                 .pl(px(leaf_indent(2)))
+                                .pr_2()
                                 .h(row_height(cx))
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child(m.clone())
+                                .child(div().flex_1().min_w_0().truncate().child(m.clone()))
                                 .into_any_element(),
                         };
                         // The table open in the front tab is marked; the keyboard cursor

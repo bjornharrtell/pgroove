@@ -323,6 +323,9 @@ fn a_live_session_browses_and_queries(cx: &mut TestAppContext) {
     f.with(cx, |ws, window, cx| {
         ws.open_table(sid, table.clone(), window, cx)
     });
+    // Also render the editable toolbar (with disabled Review/Discard when pending == 0).
+    f.command(cx, PaletteCommand::ToggleReadOnly);
+    f.command(cx, PaletteCommand::ToggleReadOnly);
     f.with(cx, |ws, window, cx| {
         ws.open_structure(sid, table, window, cx)
     });
@@ -402,4 +405,73 @@ fn double_clicking_the_empty_title_bar_zooms_the_window(cx: &mut TestAppContext)
             });
         }
     }));
+}
+
+#[cfg(target_os = "linux")]
+#[gpui_kit::test]
+fn client_decorated_title_bar_renders_window_controls(cx: &mut TestAppContext) {
+    let f = open(cx, vec![]);
+    cx.simulate_window_decorations_change(
+        f.window,
+        gpui_kit::Decorations::Client {
+            tiling: gpui_kit::Tiling::default(),
+        },
+    );
+    let mut window = gpui_kit::VisualTestContext::from_window(f.window, cx);
+    let palette = window.update(|window, cx| {
+        window.render_frame(cx);
+        window.find("palette").bounds()
+    });
+
+    let click_at = |window: &mut gpui_kit::VisualTestContext, offset_x: f32| {
+        let position =
+            gpui_kit::point(palette.right() + gpui_kit::px(offset_x), palette.center().y);
+        window.simulate_event(gpui_kit::MouseDownEvent {
+            position,
+            button: gpui_kit::MouseButton::Left,
+            modifiers: Default::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        window.simulate_event(gpui_kit::MouseUpEvent {
+            position,
+            button: gpui_kit::MouseButton::Left,
+            modifiers: Default::default(),
+            click_count: 1,
+        });
+    };
+
+    // After palette + pr_4 (16px): minimize (+28), maximize (+56), close (+84).
+    // Clicking maximize hits `zoom_window()` (unimplemented on TestWindow).
+    assert!(reaches_the_window(|| click_at(&mut window, 56.)));
+    // Clicking minimize hits `minimize_window()`.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| click_at(&mut window, 28.)));
+    // Clicking close hits `remove_window()`.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| click_at(&mut window, 84.)));
+}
+
+struct UnavailableSecrets;
+impl pgroove_core::secrets::SecretStore for UnavailableSecrets {
+    fn get(&self, _name: &str) -> anyhow::Result<Option<String>> {
+        anyhow::bail!("no credential store")
+    }
+    fn set(&self, _name: &str, _password: &str) -> anyhow::Result<()> {
+        anyhow::bail!("no credential store")
+    }
+    fn delete(&self, _name: &str) -> anyhow::Result<()> {
+        anyhow::bail!("no credential store")
+    }
+}
+
+#[gpui_kit::test]
+fn unavailable_secret_store_still_attempts_connection(cx: &mut TestAppContext) {
+    let mut f = open(cx, vec![profile("down", 1)]);
+    f.with(cx, |ws, _, _| ws.secrets = Arc::new(UnavailableSecrets));
+    f.command(cx, PaletteCommand::Connect("down".into()));
+    f.wait(cx, "the connection to fail at TCP, not secrets", |ws, _| {
+        ws.sessions.iter().any(|s| match &s.status {
+            SessionStatus::Failed(err) => !err.contains("no credential store"),
+            _ => false,
+        })
+    });
 }
