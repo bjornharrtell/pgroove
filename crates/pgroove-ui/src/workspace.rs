@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::window_corner_radii;
@@ -708,18 +708,52 @@ impl Workspace {
     }
 
     fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut bar = TabBar::new("tabs")
-            .underline()
-            .selected_index(self.active_tab)
-            .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                this.active_tab = *ix;
-                this.save_session(cx);
-                cx.notify();
-            }));
+        let ws_reorder = cx.entity();
+        let ws_ctx = cx.entity();
+        let count = self.tabs.len();
+        let mut bar =
+            TabBar::new("tabs")
+                .underline()
+                .selected_index(self.active_tab)
+                .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                    this.active_tab = *ix;
+                    this.save_session(cx);
+                    cx.notify();
+                }))
+                .on_reorder(move |from, to, _, cx| {
+                    ws_reorder.update(cx, |ws, cx| ws.move_tab(from, to, cx));
+                })
+                .context_menu(move |ix, menu, _, _| {
+                    let (a, b, c, d) = (
+                        ws_ctx.clone(),
+                        ws_ctx.clone(),
+                        ws_ctx.clone(),
+                        ws_ctx.clone(),
+                    );
+                    menu.item(
+                        PopupMenuItem::new("Close")
+                            .on_click(move |_, _, cx| a.update(cx, |ws, cx| ws.close_tab(ix, cx))),
+                    )
+                    .item(
+                        PopupMenuItem::new("Close Others")
+                            .disabled(count < 2)
+                            .on_click(move |_, _, cx| {
+                                b.update(cx, |ws, cx| ws.retain_tabs(|i| i == ix, cx))
+                            }),
+                    )
+                    .item(PopupMenuItem::new("Close All").on_click(move |_, _, cx| {
+                        c.update(cx, |ws, cx| ws.retain_tabs(|_| false, cx))
+                    }))
+                    .item(
+                        PopupMenuItem::new("Close to the Right")
+                            .disabled(ix + 1 >= count)
+                            .on_click(move |_, _, cx| {
+                                d.update(cx, |ws, cx| ws.retain_tabs(|i| i <= ix, cx))
+                            }),
+                    )
+                });
         for (ix, kind) in self.tabs.iter().enumerate() {
-            let ws = cx.entity();
             let ws_mid = cx.entity();
-            let count = self.tabs.len();
             let (icon, label) = match kind {
                 TabKind::Query(_, n) => (IconName::Code, format!("Query {n}")),
                 TabKind::Activity(_, sid) => (
@@ -736,40 +770,10 @@ impl Workspace {
                 TabKind::Settings(_) => (IconName::Settings2, "Settings".to_string()),
             };
             let tab = Tab::new()
-                .child(
-                    div()
-                        .id(("tab-ctx", ix))
-                        .flex()
-                        .items_center()
-                        .pl_3()
-                        .pr_1()
-                        .gap_1()
-                        .child(Icon::new(icon).size_4())
-                        .child(label)
-                        .context_menu(move |menu, _, _| {
-                            let (a, b, c, d) = (ws.clone(), ws.clone(), ws.clone(), ws.clone());
-                            menu.item(PopupMenuItem::new("Close").on_click(move |_, _, cx| {
-                                a.update(cx, |ws, cx| ws.close_tab(ix, cx))
-                            }))
-                            .item(
-                                PopupMenuItem::new("Close Others")
-                                    .disabled(count < 2)
-                                    .on_click(move |_, _, cx| {
-                                        b.update(cx, |ws, cx| ws.retain_tabs(|i| i == ix, cx))
-                                    }),
-                            )
-                            .item(PopupMenuItem::new("Close All").on_click(move |_, _, cx| {
-                                c.update(cx, |ws, cx| ws.retain_tabs(|_| false, cx))
-                            }))
-                            .item(
-                                PopupMenuItem::new("Close to the Right")
-                                    .disabled(ix + 1 >= count)
-                                    .on_click(move |_, _, cx| {
-                                        d.update(cx, |ws, cx| ws.retain_tabs(|i| i <= ix, cx))
-                                    }),
-                            )
-                        }),
-                )
+                .pl_3()
+                .pr_1()
+                .prefix(Icon::new(icon).size_4())
+                .label(label)
                 .suffix(
                     Button::new(("close", ix))
                         .ghost()

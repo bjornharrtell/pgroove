@@ -475,3 +475,61 @@ fn unavailable_secret_store_still_attempts_connection(cx: &mut TestAppContext) {
         })
     });
 }
+
+#[gpui_kit::test]
+fn tabs_can_be_reordered(cx: &mut TestAppContext) {
+    let mut f = open(cx, Vec::new());
+    f.command(cx, PaletteCommand::NewQuery);
+    f.command(cx, PaletteCommand::OpenSettings);
+    assert_eq!(f.tab_kinds(cx), ["query", "query", "settings"]);
+    assert_eq!(f.read(cx, |ws, _| ws.active_tab), 2);
+
+    // Drag the active Settings tab (index 2) onto the left side of tab 0.
+    f.frame(cx);
+    cx.update_window(f.window, |_, window, cx| {
+        let tab2 = window.find(("close", 2usize)).bounds();
+        let tab0 = window.find(("close", 0usize)).bounds();
+        let from = gpui_kit::point(tab2.origin.x - gpui_kit::px(30.), tab2.center().y);
+        let to = gpui_kit::point(tab0.origin.x - gpui_kit::px(50.), tab0.center().y);
+        window.drag(from, to, cx);
+    })
+    .unwrap();
+    f.frame(cx);
+    assert_eq!(f.tab_kinds(cx), ["settings", "query", "query"]);
+    assert_eq!(f.read(cx, |ws, _| ws.active_tab), 0);
+
+    // Move middle query tab before Settings: Settings shifts to index 1.
+    f.with(cx, |ws, _, cx| ws.move_tab(1, 0, cx));
+    assert_eq!(f.tab_kinds(cx), ["query", "settings", "query"]);
+    assert_eq!(f.read(cx, |ws, _| ws.active_tab), 1);
+
+    // Out-of-bounds and no-op moves leave state intact.
+    f.with(cx, |ws, _, cx| {
+        ws.move_tab(1, 1, cx);
+        ws.move_tab(0, 99, cx);
+    });
+    assert_eq!(f.tab_kinds(cx), ["query", "settings", "query"]);
+    assert_eq!(f.read(cx, |ws, _| ws.active_tab), 1);
+
+    // Right-clicking a tab builds the TabBar context menu.
+    let mut window = gpui_kit::VisualTestContext::from_window(f.window, cx);
+    let pos = window.update(|window, cx| {
+        window.render_frame(cx);
+        let tab0 = window.find(("close", 0usize)).bounds();
+        gpui_kit::point(tab0.origin.x - gpui_kit::px(30.), tab0.center().y)
+    });
+    window.simulate_event(gpui_kit::MouseDownEvent {
+        position: pos,
+        button: gpui_kit::MouseButton::Right,
+        modifiers: Default::default(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    window.simulate_event(gpui_kit::MouseUpEvent {
+        position: pos,
+        button: gpui_kit::MouseButton::Right,
+        modifiers: Default::default(),
+        click_count: 1,
+    });
+    window.update(|window, cx| window.render_frame(cx));
+}

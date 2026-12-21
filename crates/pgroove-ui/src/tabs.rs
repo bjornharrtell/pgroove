@@ -370,6 +370,18 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Moves the tab at `from` to index `to`, keeping the same tab active.
+    pub(crate) fn move_tab(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
+            return;
+        }
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        self.active_tab = reorder_active(self.active_tab, from, to);
+        self.save_session(cx);
+        cx.notify();
+    }
+
     /// Closes every tab for which `keep` is false, like single close (no
     /// unsaved-text prompt). Keeps the active tab if it survives, else the
     /// nearest earlier survivor.
@@ -420,5 +432,39 @@ impl Workspace {
         self.last_session = Some(sid);
         self.save_session(cx);
         cx.notify();
+    }
+}
+
+/// The active tab's new index after moving the tab at `from` to `to`.
+fn reorder_active(active: usize, from: usize, to: usize) -> usize {
+    if active == from {
+        to
+    } else if from < active && active <= to {
+        active - 1
+    } else if to <= active && active < from {
+        active + 1
+    } else {
+        active
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reorder_active;
+
+    #[test]
+    fn reorder_active_follows_the_active_tab() {
+        // Active tab itself is dragged right or left.
+        assert_eq!(reorder_active(0, 0, 2), 2);
+        assert_eq!(reorder_active(2, 2, 0), 0);
+        // Earlier tab moves past the active tab: active shifts left.
+        assert_eq!(reorder_active(1, 0, 2), 0);
+        assert_eq!(reorder_active(2, 0, 2), 1);
+        // Later tab moves before the active tab: active shifts right.
+        assert_eq!(reorder_active(1, 2, 0), 2);
+        assert_eq!(reorder_active(0, 2, 0), 1);
+        // Move does not cross the active tab: unchanged.
+        assert_eq!(reorder_active(0, 1, 2), 0);
+        assert_eq!(reorder_active(2, 0, 1), 2);
     }
 }
