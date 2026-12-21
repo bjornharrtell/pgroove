@@ -5541,7 +5541,7 @@ dependencies = [
 
 [[package]]
 name = "pgroove-app"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -5554,7 +5554,7 @@ dependencies = [
 
 [[package]]
 name = "pgroove-core"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
@@ -5589,7 +5589,7 @@ dependencies = [
 
 [[package]]
 name = "pgroove-ui"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "gpui-kit",
