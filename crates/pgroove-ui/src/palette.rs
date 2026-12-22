@@ -18,6 +18,7 @@ pub enum PaletteCommand {
     ImportDbeaver,
     ImportDbeaverFrom,
     Connect(String),
+    Reconnect,
     Disconnect,
     CheckUpdates,
     InstallUpdate,
@@ -52,6 +53,8 @@ fn entry(
 /// What the palette needs to know to decide which commands to offer.
 pub struct PaletteContext {
     pub connected: bool,
+    /// At least one session exists (including connecting or failed, so Reconnect/Disconnect apply).
+    pub has_session: bool,
     pub read_only: bool,
     /// A newer version has been found and can be installed.
     pub update_available: bool,
@@ -99,6 +102,11 @@ pub fn groups(connections: &[String], ctx: &PaletteContext) -> Vec<PaletteGroup>
                 &["sessions", "locks", "stats"],
             ),
             entry(RefreshTree, "Refresh schema tree", &["reload"]),
+        ]);
+    }
+    if ctx.has_session || connected {
+        server.extend([
+            entry(Reconnect, "Reconnect", &["retry", "reset"]),
             entry(Disconnect, "Disconnect", &["close"]),
         ]);
     }
@@ -177,6 +185,7 @@ mod tests {
     fn ctx(connected: bool, read_only: bool, update: bool) -> PaletteContext {
         PaletteContext {
             connected,
+            has_session: connected,
             read_only,
             update_available: update,
         }
@@ -211,6 +220,7 @@ mod tests {
         assert!(titles(&g, 0).contains(&"Run script (selection or everything)"));
         assert!(titles(&g, 0).contains(&"Analyze query"));
         assert!(titles(&g, 1).contains(&"Open activity monitor"));
+        assert!(titles(&g, 1).contains(&"Reconnect"));
         assert!(titles(&g, 1).contains(&"Disconnect"));
         assert_eq!(titles(&g, 1)[0], "Block writes (turn on read-only)");
         assert_eq!(

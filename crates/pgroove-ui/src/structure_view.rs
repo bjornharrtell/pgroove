@@ -49,6 +49,11 @@ impl StructureView {
         v
     }
 
+    /// Points the structure view at a new connection (e.g. after reconnect).
+    pub fn rebind(&mut self, client: Arc<pgroove_core::Client>) {
+        self.client = client;
+    }
+
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
         let generation = self.generation;

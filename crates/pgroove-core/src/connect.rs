@@ -21,6 +21,8 @@ pub fn build_config(profile: &ConnectionProfile, password: Option<&str>) -> Conf
         .user(&profile.user)
         .application_name("pgroove")
         .connect_timeout(Duration::from_secs(10))
+        .keepalives(true)
+        .keepalives_idle(Duration::from_secs(30))
         .ssl_mode(match profile.ssl {
             SslMode::Disable => DriverSsl::Disable,
             SslMode::Prefer => DriverSsl::Prefer,
@@ -98,22 +100,45 @@ pub fn tls_connector(mode: SslMode) -> Result<MakeRustlsConnect> {
 /// that accepts TCP but never answers cannot leave a session connecting forever.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Receiver that resolves when the background connection driver exits.
+/// `Some(msg)` carries the error reason; `None` means a clean EOF.
+pub type DisconnectRx = tokio::sync::oneshot::Receiver<Option<String>>;
+
 async fn connect_attempt(
     profile: &ConnectionProfile,
     password: Option<&str>,
-) -> Result<(Client, String)> {
+) -> Result<(Client, String, DisconnectRx)> {
     let (client, conn) = build_config(profile, password)
         .connect(tls_connector(profile.ssl)?)
         .await
         .with_context(|| format!("connecting to {}", profile.label()))?;
     let name = profile.name.clone();
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        if let Err(e) = conn.await {
-            log::warn!("connection {name} closed: {e}");
-        }
+        let reason = match conn.await {
+            Ok(()) => None,
+            Err(e) => {
+                log::warn!("connection {name} closed: {e}");
+                Some(e.to_string())
+            }
+        };
+        let _ = closed_tx.send(reason);
     });
     let row = client.query_one("show server_version", &[]).await?;
-    Ok((client, row.get(0)))
+    Ok((client, row.get(0), closed_rx))
+}
+
+/// Connects and spawns the connection driver task on the current tokio runtime.
+/// Returns the client, server version string, and a channel that fires if the
+/// connection drops unexpectedly.
+pub async fn connect_monitored(
+    profile: &ConnectionProfile,
+    password: Option<&str>,
+) -> Result<(Client, String, DisconnectRx)> {
+    let label = profile.label();
+    tokio::time::timeout(CONNECT_TIMEOUT, connect_attempt(profile, password))
+        .await
+        .map_err(|_| anyhow::anyhow!("connecting to {label} timed out after {CONNECT_TIMEOUT:?}"))?
 }
 
 /// Connects and spawns the connection driver task on the current tokio runtime.
@@ -122,10 +147,8 @@ pub async fn connect(
     profile: &ConnectionProfile,
     password: Option<&str>,
 ) -> Result<(Client, String)> {
-    let label = profile.label();
-    tokio::time::timeout(CONNECT_TIMEOUT, connect_attempt(profile, password))
-        .await
-        .map_err(|_| anyhow::anyhow!("connecting to {label} timed out after {CONNECT_TIMEOUT:?}"))?
+    let (client, version, _closed) = connect_monitored(profile, password).await?;
+    Ok((client, version))
 }
 
 /// Test helper: connects using `PGROOVE_TEST_PG=host:port:user:password:db`, if set.

@@ -58,6 +58,11 @@ impl Workspace {
                     self.open_session(p, cx);
                 }
             }
+            Reconnect => {
+                if let Some(sid) = self.focused_session(cx) {
+                    self.reconnect_session(sid, cx);
+                }
+            }
             Disconnect => {
                 if let Some(sid) = self.focused_session(cx) {
                     self.close_session(sid, cx);
@@ -80,6 +85,7 @@ impl Workspace {
             &names,
             &palette::PaletteContext {
                 connected: self.ready_sessions().next().is_some(),
+                has_session: !self.sessions.is_empty(),
                 read_only: cx.global::<ReadOnlyMode>().0,
                 update_available: matches!(self.update, UpdateState::Available(_)),
             },

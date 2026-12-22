@@ -594,6 +594,14 @@ impl Workspace {
                 .build(window, cx)
             })
             .on_click(cx.listener(move |this, _, _, cx| match session {
+                Some(id)
+                    if matches!(
+                        this.session(id).map(|s| &s.status),
+                        Some(SessionStatus::Failed(_))
+                    ) =>
+                {
+                    this.reconnect_session(id, cx);
+                }
                 Some(id) => this.close_session(id, cx),
                 None => {
                     this.open_session(profile.clone(), cx);
@@ -603,7 +611,8 @@ impl Workspace {
             row = row.font_weight(FontWeight::MEDIUM);
         }
         row.context_menu(move |menu, _, _| {
-            let (open_this, refresh_this) = (menu_this.clone(), menu_this.clone());
+            let (open_this, refresh_this, reconnect_this) =
+                (menu_this.clone(), menu_this.clone(), menu_this.clone());
             // A database that is not open has no connection to run a query on, and no tree to
             // refresh.
             menu.item(
@@ -623,6 +632,15 @@ impl Workspace {
                     .on_click(move |_, _, cx| {
                         if let Some(id) = session {
                             refresh_this.update(cx, |ws, cx| ws.refresh_session(id, cx))
+                        }
+                    }),
+            )
+            .item(
+                PopupMenuItem::new("Reconnect")
+                    .disabled(session.is_none())
+                    .on_click(move |_, _, cx| {
+                        if let Some(id) = session {
+                            reconnect_this.update(cx, |ws, cx| ws.reconnect_session(id, cx))
                         }
                     }),
             )

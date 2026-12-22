@@ -97,6 +97,14 @@ impl TableView {
         self.pane.update(cx, |p, cx| p.rescale(cx));
     }
 
+    /// Points the viewer (and its structure view, if open) at a fresh connection after reconnect.
+    pub(crate) fn rebind(&mut self, client: Arc<pgroove_core::Client>, cx: &mut Context<Self>) {
+        self.client = client.clone();
+        if let Some(st) = &self.structure {
+            st.update(cx, |s, _| s.rebind(client));
+        }
+    }
+
     pub fn new(
         table: TableRef,
         client: Arc<pgroove_core::Client>,
@@ -483,7 +491,7 @@ impl TableView {
         &self.table
     }
 
-    fn pending(&self, cx: &App) -> usize {
+    pub(crate) fn pending(&self, cx: &App) -> usize {
         self.pane
             .read(cx)
             .grid()
@@ -491,6 +499,12 @@ impl TableView {
             .delegate()
             .session()
             .map_or(0, EditSession::pending_count)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stage_delete_row(&mut self, row: usize, cx: &mut Context<Self>) {
+        self.pane
+            .update(cx, |p, cx| p.edit_session(cx, |s| s.toggle_delete(row)));
     }
 
     /// True (with a notice) when unsaved edits would be lost by reloading.

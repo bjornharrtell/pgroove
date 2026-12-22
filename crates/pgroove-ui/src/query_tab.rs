@@ -172,6 +172,11 @@ impl QueryTab {
         self.results.update(cx, |p, cx| p.rescale(cx));
     }
 
+    /// Focus handle of the SQL editor.
+    pub(crate) fn editor_focus(&self, cx: &App) -> FocusHandle {
+        self.editor.read(cx).focus_handle(cx)
+    }
+
     pub fn new(
         runtime: Arc<Runtime>,
         completions: SharedIndex,
@@ -1157,7 +1162,11 @@ impl Render for QueryTab {
                             .ghost()
                             .xsmall()
                             .label("Format")
-                            .tooltip("Format SQL (Ctrl+Shift+F)")
+                            .tooltip(if cfg!(target_os = "macos") {
+                                "Format SQL (Cmd+Shift+F)"
+                            } else {
+                                "Format SQL (Ctrl+Shift+F)"
+                            })
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.format_sql(window, cx)),
                             ),

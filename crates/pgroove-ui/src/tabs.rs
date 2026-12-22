@@ -5,6 +5,7 @@ use pgroove_core::catalog::ObjectKind;
 use pgroove_core::data::TableRef;
 
 use crate::activity_view::ActivityView;
+use crate::dialogs::DialogActions;
 use crate::mode::ReadOnlyMode;
 use crate::query_tab::{EditorResized, QueryTab, RowLimitChanged};
 use crate::settings_view::{ReloadThemesRequested, SettingsChanged, SettingsView, effects};
@@ -370,6 +371,99 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Closes tab `ix`, asking first if it is a table tab with staged edits.
+    pub(crate) fn request_close_tab(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(prompt) = self.pending_edits_prompt(|i| i != ix, cx) {
+            let ws = cx.entity();
+            window.open_dialog(cx, move |dialog, _, _| {
+                let ws = ws.clone();
+                dialog
+                    .title("Unsaved edits")
+                    .child(div().text_sm().child(prompt.clone()))
+                    .actions("Discard & close", true, move |_, window, cx| {
+                        ws.update(cx, |this, cx| {
+                            this.close_tab(ix, cx);
+                            this.focus_initial(window, cx);
+                        });
+                        true
+                    })
+            });
+            return;
+        }
+        self.close_tab(ix, cx);
+        self.focus_initial(window, cx);
+    }
+
+    /// Closes every tab for which `keep` is false, asking first if any closing
+    /// table tab has staged edits.
+    pub(crate) fn request_retain_tabs(
+        &mut self,
+        keep: impl Fn(usize) -> bool + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(prompt) = self.pending_edits_prompt(&keep, cx) {
+            let ws = cx.entity();
+            let keep = std::rc::Rc::new(keep);
+            window.open_dialog(cx, move |dialog, _, _| {
+                let ws = ws.clone();
+                let keep = keep.clone();
+                dialog
+                    .title("Unsaved edits")
+                    .child(div().text_sm().child(prompt.clone()))
+                    .actions("Discard & close", true, move |_, window, cx| {
+                        let keep = keep.clone();
+                        ws.update(cx, |this, cx| {
+                            this.retain_tabs(|i| keep(i), cx);
+                            this.focus_initial(window, cx);
+                        });
+                        true
+                    })
+            });
+            return;
+        }
+        self.retain_tabs(keep, cx);
+        self.focus_initial(window, cx);
+    }
+
+    fn pending_edits_prompt(&self, keep: impl Fn(usize) -> bool, cx: &App) -> Option<String> {
+        let closing: Vec<(String, usize)> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !keep(*i))
+            .filter_map(|(_, t)| match t {
+                TabKind::Table(v, _) => {
+                    let view = v.read(cx);
+                    Some((view.table().name.clone(), view.pending(cx)))
+                }
+                _ => None,
+            })
+            .collect();
+        pending_edits_summary(&closing)
+    }
+
+    /// Cycles the active tab forward (`delta > 0`) or backward (`delta < 0`), wrapping around.
+    pub(crate) fn step_active_tab(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = step_tab(self.active_tab, self.tabs.len(), delta);
+        if next != self.active_tab {
+            self.active_tab = next;
+            self.focus_initial(window, cx);
+            self.save_session(cx);
+            cx.notify();
+        }
+    }
+
     /// Moves the tab at `from` to index `to`, keeping the same tab active.
     pub(crate) fn move_tab(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
         if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
@@ -435,6 +529,35 @@ impl Workspace {
     }
 }
 
+/// The next tab index when stepping by `delta` with wrap-around.
+fn step_tab(active: usize, len: usize, delta: isize) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    ((active as isize + delta).rem_euclid(len as isize)) as usize
+}
+
+/// Prompt asking whether to discard staged edits in closing tables, or `None` when clean.
+fn pending_edits_summary(tables: &[(String, usize)]) -> Option<String> {
+    let dirty: Vec<(&str, usize)> = tables
+        .iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(name, n)| (name.as_str(), *n))
+        .collect();
+    match dirty.as_slice() {
+        [] => None,
+        [(name, 1)] => Some(format!("Discard 1 unsaved change in {name}?")),
+        [(name, n)] => Some(format!("Discard {n} unsaved changes in {name}?")),
+        many => {
+            let total: usize = many.iter().map(|(_, n)| *n).sum();
+            Some(format!(
+                "Discard {total} unsaved changes across {} tables?",
+                many.len()
+            ))
+        }
+    }
+}
+
 /// The active tab's new index after moving the tab at `from` to `to`.
 fn reorder_active(active: usize, from: usize, to: usize) -> usize {
     if active == from {
@@ -450,7 +573,39 @@ fn reorder_active(active: usize, from: usize, to: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::reorder_active;
+    use super::{pending_edits_summary, reorder_active, step_tab};
+
+    #[test]
+    fn step_tab_wraps_in_both_directions() {
+        assert_eq!(step_tab(0, 0, 1), 0);
+        assert_eq!(step_tab(0, 1, 1), 0);
+        assert_eq!(step_tab(0, 3, 1), 1);
+        assert_eq!(step_tab(2, 3, 1), 0);
+        assert_eq!(step_tab(0, 3, -1), 2);
+        assert_eq!(step_tab(2, 3, -1), 1);
+    }
+
+    #[test]
+    fn pending_edits_summary_formats_single_and_multiple_tables() {
+        assert_eq!(pending_edits_summary(&[]), None);
+        assert_eq!(pending_edits_summary(&[("users".into(), 0)]), None);
+        assert_eq!(
+            pending_edits_summary(&[("users".into(), 1)]),
+            Some("Discard 1 unsaved change in users?".into())
+        );
+        assert_eq!(
+            pending_edits_summary(&[("users".into(), 3)]),
+            Some("Discard 3 unsaved changes in users?".into())
+        );
+        assert_eq!(
+            pending_edits_summary(&[
+                ("users".into(), 2),
+                ("clean".into(), 0),
+                ("orders".into(), 4)
+            ]),
+            Some("Discard 6 unsaved changes across 2 tables?".into())
+        );
+    }
 
     #[test]
     fn reorder_active_follows_the_active_tab() {

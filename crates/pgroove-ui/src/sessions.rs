@@ -3,7 +3,7 @@ use std::sync::Arc;
 use gpui_kit::*;
 use pgroove_core::data::TableRef;
 use pgroove_core::session::ActiveTab;
-use pgroove_core::{ConnectionProfile, connect::connect};
+use pgroove_core::{ConnectionProfile, connect::connect_monitored};
 
 use crate::mode::ReadOnlyMode;
 use crate::query_tab::QueryTab;
@@ -50,6 +50,8 @@ pub(crate) struct DbSession {
     /// Databases of the server, as listed by this session.
     pub(crate) databases: Option<Vec<String>>,
     pub(crate) index: Option<pgroove_core::completion::Index>,
+    /// Bumped on every connect/reconnect so stale results or drop signals are ignored.
+    pub(crate) connect_gen: u64,
 }
 
 impl DbSession {
@@ -125,13 +127,36 @@ impl Workspace {
         self.last_session = Some(id);
         self.sessions.push(DbSession {
             id,
-            profile: profile.clone(),
+            profile,
             client: None,
             status: SessionStatus::Connecting,
             tree: SchemaTree::default(),
             databases: None,
             index: None,
+            connect_gen: 0,
         });
+        self.connect_session(id, cx);
+        id
+    }
+
+    /// Reconnects an existing session in place, keeping its open table, query, and activity tabs.
+    pub(crate) fn reconnect_session(&mut self, id: usize, cx: &mut Context<Self>) {
+        if self.session(id).is_none() {
+            return;
+        }
+        self.last_session = Some(id);
+        self.connect_session(id, cx);
+    }
+
+    fn connect_session(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some(s) = self.session_mut(id) else {
+            return;
+        };
+        s.connect_gen += 1;
+        let generation = s.connect_gen;
+        s.client = None;
+        s.status = SessionStatus::Connecting;
+        let profile = s.profile.clone();
         cx.notify();
         let secrets = self.secrets.clone();
         let read_only = cx.global::<ReadOnlyMode>().0;
@@ -143,9 +168,9 @@ impl Workspace {
                     None
                 }
             };
-            let (client, version) = connect(&profile, pw.as_deref()).await?;
+            let (client, version, closed_rx) = connect_monitored(&profile, pw.as_deref()).await?;
             pgroove_core::edit::set_read_only(&client, read_only).await?;
-            anyhow::Ok((client, version))
+            anyhow::Ok((client, version, closed_rx))
         });
         cx.spawn(async move |this, cx| {
             let result = match task.await {
@@ -156,10 +181,15 @@ impl Workspace {
                 let Some(s) = this.session_mut(id) else {
                     return; // closed while connecting
                 };
+                if s.connect_gen != generation {
+                    return; // superseded by a newer reconnect
+                }
                 match result {
-                    Ok((client, version)) => {
-                        s.client = Some(Arc::new(client));
+                    Ok((client, version, closed_rx)) => {
+                        let client = Arc::new(client);
+                        s.client = Some(client.clone());
                         s.status = SessionStatus::Ready { version };
+                        this.rebind_session_tabs(id, client, cx);
                         this.bind_unbound_queries(id, cx);
                         this.save_session(cx);
                         this.load_schemas(id, cx);
@@ -168,6 +198,7 @@ impl Workspace {
                         this.load_completions(id, cx);
                         let text = this.tree_filter.read(cx).value().to_string();
                         this.sync_filter(id, &text, cx);
+                        this.watch_connection_drop(id, generation, closed_rx, cx);
                     }
                     Err(e) => {
                         log::warn!("connect failed: {e:#}");
@@ -179,7 +210,68 @@ impl Workspace {
             .ok();
         })
         .detach();
-        id
+    }
+
+    /// Rebinds open tabs belonging to `id` after an in-place reconnect.
+    fn rebind_session_tabs(
+        &mut self,
+        id: usize,
+        client: Arc<pgroove_core::Client>,
+        cx: &mut Context<Self>,
+    ) {
+        let tabs: Vec<TabKind> = self
+            .tabs
+            .iter()
+            .filter_map(|t| match t {
+                TabKind::Query(q, n) if q.read(cx).session() == Some(id) => {
+                    Some(TabKind::Query(q.clone(), *n))
+                }
+                TabKind::Table(v, s) if *s == id => Some(TabKind::Table(v.clone(), *s)),
+                TabKind::Activity(v, s) if *s == id => Some(TabKind::Activity(v.clone(), *s)),
+                _ => None,
+            })
+            .collect();
+        for tab in tabs {
+            match tab {
+                TabKind::Query(q, _) => self.bind_query(&q, Some(id), cx),
+                TabKind::Table(v, _) => v.update(cx, |v, cx| v.rebind(client.clone(), cx)),
+                TabKind::Activity(v, _) => v.update(cx, |v, cx| v.rebind(client.clone(), cx)),
+                TabKind::Settings(_) => {}
+            }
+        }
+    }
+
+    /// Marks the session as failed if the underlying TCP connection closes unexpectedly.
+    fn watch_connection_drop(
+        &self,
+        id: usize,
+        generation: u64,
+        closed_rx: pgroove_core::connect::DisconnectRx,
+        cx: &mut Context<Self>,
+    ) {
+        let wait = self.runtime.spawn(async move { closed_rx.await.ok() });
+        cx.spawn(async move |this, cx| {
+            let Ok(Some(reason)) = wait.await else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                let Some(s) = this.session_mut(id) else {
+                    return;
+                };
+                if s.connect_gen != generation {
+                    return;
+                }
+                let msg = match reason {
+                    Some(e) => format!("connection lost: {e}"),
+                    None => "connection closed by server".to_string(),
+                };
+                s.client = None;
+                s.status = SessionStatus::Failed(msg);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Closes one open database and the tabs that belong to it.

@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt;
 use std::time::Duration;
 
@@ -270,6 +271,14 @@ fn a_refused_connection_shows_as_failed(cx: &mut TestAppContext) {
             .iter()
             .any(|s| matches!(s.status, SessionStatus::Failed(_)))
     });
+    // Render with the failed session so the Reconnect toolbar button is built, then retry.
+    f.frame(cx);
+    f.command(cx, PaletteCommand::Reconnect);
+    f.wait(cx, "the reconnect attempt to fail", |ws, _| {
+        ws.sessions
+            .iter()
+            .any(|s| s.connect_gen >= 2 && matches!(s.status, SessionStatus::Failed(_)))
+    });
     f.command(cx, PaletteCommand::Disconnect);
     assert!(f.read(cx, |ws, _| ws.sessions.is_empty()));
 }
@@ -335,6 +344,45 @@ fn a_live_session_browses_and_queries(cx: &mut TestAppContext) {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(f.tab_kinds(cx), ["query", "table", "activity"]);
+
+    // Reconnecting in place keeps all open tabs and gives them a fresh connection.
+    let gen_before = f.read(cx, |ws, _| ws.sessions[0].connect_gen);
+    f.command(cx, PaletteCommand::Reconnect);
+    f.wait(cx, "in-place reconnect to finish", |ws, _| {
+        ws.sessions
+            .iter()
+            .any(|s| s.connect_gen > gen_before && s.client.is_some())
+    });
+    assert_eq!(f.tab_kinds(cx), ["query", "table", "activity"]);
+
+    // Staging an edit marks the table tab dirty and blocks silent close behind a confirmation dialog.
+    f.with(cx, |ws, _, cx| {
+        if let TabKind::Table(v, _) = &ws.tabs[1] {
+            v.update(cx, |v, cx| v.stage_delete_row(0, cx));
+        }
+    });
+    f.frame(cx);
+    f.with(cx, |ws, window, cx| ws.request_close_tab(1, window, cx));
+    assert_eq!(f.tab_kinds(cx), ["query", "table", "activity"]);
+    f.with(cx, |_, window, cx| window.close_dialog(cx));
+    f.with(cx, |ws, window, cx| {
+        ws.request_retain_tabs(|_| false, window, cx)
+    });
+    assert_eq!(f.tab_kinds(cx), ["query", "table", "activity"]);
+    f.with(cx, |_, window, cx| window.close_dialog(cx));
+
+    // Terminating the backend from SQL triggers drop detection on the session.
+    let new_client = f.read(cx, |ws, _| ws.sessions[0].client.clone().unwrap());
+    let _ = f.read(cx, |ws, _| ws.runtime.clone()).block_on(async {
+        new_client
+            .batch_execute("select pg_terminate_backend(pg_backend_pid())")
+            .await
+    });
+    f.wait(cx, "dropped connection to surface as failed", |ws, _| {
+        ws.sessions
+            .iter()
+            .any(|s| s.client.is_none() && matches!(s.status, SessionStatus::Failed(_)))
+    });
 
     f.command(cx, PaletteCommand::Disconnect);
     assert!(f.read(cx, |ws, _| ws.sessions.is_empty()));
@@ -532,4 +580,38 @@ fn tabs_can_be_reordered(cx: &mut TestAppContext) {
         click_count: 1,
     });
     window.update(|window, cx| window.render_frame(cx));
+}
+
+#[gpui_kit::test]
+fn startup_focus_and_tab_shortcuts_work_immediately(cx: &mut TestAppContext) {
+    let mut f = open(cx, Vec::new());
+    f.frame(cx);
+    // The initial query editor has focus right away, without a first click.
+    let focused = cx
+        .update_window(f.window, |_, window, cx| window.focused(cx).is_some())
+        .unwrap();
+    assert!(focused);
+
+    let mut window = gpui_kit::VisualTestContext::from_window(f.window, cx);
+    window.dispatch_action(crate::NewTab);
+    window.update(|window, cx| window.render_frame(cx));
+    assert_eq!(f.tab_kinds(cx), ["query", "query"]);
+    assert_eq!(f.read(cx, |ws, _| ws.active_tab), 1);
+
+    window.dispatch_action(crate::NextTab);
+    assert_eq!(f.read(cx, |ws, _| ws.active_tab), 0);
+
+    window.dispatch_action(crate::PrevTab);
+    assert_eq!(f.read(cx, |ws, _| ws.active_tab), 1);
+
+    // Close both tabs via CloseTab; focus stays on the workspace root so NewTab still works.
+    window.dispatch_action(crate::CloseTab);
+    assert_eq!(f.tab_kinds(cx), ["query"]);
+    window.dispatch_action(crate::CloseTab);
+    assert!(f.tab_kinds(cx).is_empty());
+    window.dispatch_action(crate::CloseTab);
+    assert!(f.tab_kinds(cx).is_empty());
+
+    window.dispatch_action(crate::NewTab);
+    assert_eq!(f.tab_kinds(cx), ["query"]);
 }

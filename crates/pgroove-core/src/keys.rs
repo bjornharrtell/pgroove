@@ -11,9 +11,16 @@ pub const DEFAULTS: &[(&str, &[&str])] = &[
     ("run_query", &["ctrl-enter", "cmd-enter"]),
     ("run_script", &["alt-x"]),
     ("cancel_query", &["escape"]),
-    ("format_sql", &["ctrl-shift-f"]),
+    ("format_sql", &["ctrl-shift-f", "cmd-shift-f"]),
     ("open_palette", &["ctrl-k", "cmd-k"]),
     ("toggle_fullscreen", &["f11", "ctrl-cmd-f"]),
+    ("new_tab", &["ctrl-t", "cmd-t"]),
+    ("close_tab", &["ctrl-w", "cmd-w"]),
+    ("next_tab", &["ctrl-tab", "ctrl-pagedown", "cmd-shift-]"]),
+    (
+        "prev_tab",
+        &["ctrl-shift-tab", "ctrl-pageup", "cmd-shift-["],
+    ),
 ];
 
 #[derive(Deserialize)]
@@ -86,7 +93,12 @@ mod tests {
         assert!(unknown.is_empty());
         assert!(b.contains(&("run_query".into(), "ctrl-enter".into())));
         assert!(b.contains(&("open_palette".into(), "cmd-k".into())));
-        assert_eq!(b.len(), 9);
+        assert!(b.contains(&("format_sql".into(), "cmd-shift-f".into())));
+        assert!(b.contains(&("new_tab".into(), "ctrl-t".into())));
+        assert!(b.contains(&("close_tab".into(), "ctrl-w".into())));
+        assert!(b.contains(&("next_tab".into(), "ctrl-tab".into())));
+        assert!(b.contains(&("prev_tab".into(), "ctrl-shift-tab".into())));
+        assert_eq!(b.len(), 20);
         assert!(b.contains(&("run_script".into(), "alt-x".into())));
         assert!(b.contains(&("toggle_fullscreen".into(), "f11".into())));
     }

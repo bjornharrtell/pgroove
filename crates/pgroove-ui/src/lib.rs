@@ -36,7 +36,7 @@ use gpui_kit::{App, KeyBinding};
 
 pub use query_tab::{CancelQuery, FormatSql, RunQuery, RunScript};
 pub use sidebar::step_cursor;
-pub use workspace::{OpenPalette, Startup, ToggleFullscreen};
+pub use workspace::{CloseTab, NewTab, NextTab, OpenPalette, PrevTab, Startup, ToggleFullscreen};
 
 /// The action and key context for a command name from `pgroove_core::keys`.
 fn action_for(name: &str) -> Option<(Box<dyn gpui_kit::Action>, Option<&'static str>)> {
@@ -47,6 +47,10 @@ fn action_for(name: &str) -> Option<(Box<dyn gpui_kit::Action>, Option<&'static 
         "format_sql" => (Box::new(FormatSql), None),
         "open_palette" => (Box::new(OpenPalette), None),
         "toggle_fullscreen" => (Box::new(ToggleFullscreen), None),
+        "new_tab" => (Box::new(NewTab), None),
+        "close_tab" => (Box::new(CloseTab), None),
+        "next_tab" => (Box::new(NextTab), None),
+        "prev_tab" => (Box::new(PrevTab), None),
         _ => return None,
     })
 }
@@ -144,7 +148,6 @@ pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("ctrl-q", Quit, None),
-        KeyBinding::new("cmd-w", CloseWindow, None),
     ]);
     cx.set_menus([gpui_kit::Menu {
         name: "pgroove".into(),

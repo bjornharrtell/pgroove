@@ -31,6 +31,10 @@ actions!(
     [
         OpenPalette,
         ToggleFullscreen,
+        NewTab,
+        CloseTab,
+        NextTab,
+        PrevTab,
         SidebarUp,
         SidebarDown,
         SidebarActivate,
@@ -66,6 +70,8 @@ pub struct Workspace {
     /// Connection groups folded in the sidebar (lowercase names).
     pub(crate) collapsed_groups: std::collections::BTreeSet<String>,
     pub(crate) pending_active: Option<ActiveTab>,
+    /// Root focus handle so window-level shortcuts work even with no focused child.
+    pub(crate) focus_handle: FocusHandle,
     /// Keyboard focus and cursor of the sidebar tree.
     pub(crate) sidebar_focus: FocusHandle,
     pub(crate) sidebar_scroll: UniformListScrollHandle,
@@ -210,6 +216,7 @@ impl Workspace {
             collapsed_groups: session.collapsed_groups.iter().cloned().collect(),
             dbeaver_offer_pending,
             pending_active: session.active.clone(),
+            focus_handle: cx.focus_handle(),
             sidebar_focus: cx.focus_handle(),
             sidebar_scroll: UniformListScrollHandle::new(),
             cursor: None,
@@ -275,7 +282,19 @@ impl Workspace {
                 );
             }
         }
+        this.focus_initial(window, cx);
         this
+    }
+
+    /// Focuses the active query editor (or the workspace root) so keyboard shortcuts work
+    /// immediately without a first click.
+    pub(crate) fn focus_initial(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(TabKind::Query(q, _)) = self.tabs.get(self.active_tab) {
+            let handle = q.read(cx).editor_focus(cx);
+            window.focus(&handle, cx);
+        } else {
+            window.focus(&self.focus_handle, cx);
+        }
     }
 
     /// Writes the restorable state (open databases, queries, tables, window size).
@@ -543,6 +562,8 @@ impl Workspace {
             }
             None => ("No connection".to_string(), theme.muted_foreground),
         };
+        let failed_sid =
+            focused.and_then(|s| matches!(s.status, SessionStatus::Failed(_)).then_some(s.id));
         let accent = focused.and_then(|s| s.profile.color).map(|c| c.rgb());
         crate::title_bar::title_bar(
             h_flex()
@@ -570,6 +591,17 @@ impl Workspace {
                         .child(Icon::new(IconName::Circle).size_3().text_color(color))
                         .child(label),
                 )
+                .children(failed_sid.map(|sid| {
+                    Button::new("reconnect")
+                        .outline()
+                        .xsmall()
+                        .icon(IconName::RefreshCw)
+                        .label("Reconnect")
+                        .tooltip("Reconnect this database and keep open tabs")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.reconnect_session(sid, cx);
+                        }))
+                }))
                 .child(mode_chip)
                 .child(
                     Button::new("activity")
@@ -711,47 +743,51 @@ impl Workspace {
         let ws_reorder = cx.entity();
         let ws_ctx = cx.entity();
         let count = self.tabs.len();
-        let mut bar =
-            TabBar::new("tabs")
-                .underline()
-                .selected_index(self.active_tab)
-                .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                    this.active_tab = *ix;
-                    this.save_session(cx);
-                    cx.notify();
+        let mut bar = TabBar::new("tabs")
+            .underline()
+            .selected_index(self.active_tab)
+            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                this.active_tab = *ix;
+                this.save_session(cx);
+                cx.notify();
+            }))
+            .on_reorder(move |from, to, _, cx| {
+                ws_reorder.update(cx, |ws, cx| ws.move_tab(from, to, cx));
+            })
+            .context_menu(move |ix, menu, _, _| {
+                let (a, b, c, d) = (
+                    ws_ctx.clone(),
+                    ws_ctx.clone(),
+                    ws_ctx.clone(),
+                    ws_ctx.clone(),
+                );
+                menu.item(PopupMenuItem::new("Close").on_click(move |_, window, cx| {
+                    a.update(cx, |ws, cx| ws.request_close_tab(ix, window, cx))
                 }))
-                .on_reorder(move |from, to, _, cx| {
-                    ws_reorder.update(cx, |ws, cx| ws.move_tab(from, to, cx));
-                })
-                .context_menu(move |ix, menu, _, _| {
-                    let (a, b, c, d) = (
-                        ws_ctx.clone(),
-                        ws_ctx.clone(),
-                        ws_ctx.clone(),
-                        ws_ctx.clone(),
-                    );
-                    menu.item(
-                        PopupMenuItem::new("Close")
-                            .on_click(move |_, _, cx| a.update(cx, |ws, cx| ws.close_tab(ix, cx))),
-                    )
-                    .item(
-                        PopupMenuItem::new("Close Others")
-                            .disabled(count < 2)
-                            .on_click(move |_, _, cx| {
-                                b.update(cx, |ws, cx| ws.retain_tabs(|i| i == ix, cx))
-                            }),
-                    )
-                    .item(PopupMenuItem::new("Close All").on_click(move |_, _, cx| {
-                        c.update(cx, |ws, cx| ws.retain_tabs(|_| false, cx))
-                    }))
-                    .item(
-                        PopupMenuItem::new("Close to the Right")
-                            .disabled(ix + 1 >= count)
-                            .on_click(move |_, _, cx| {
-                                d.update(cx, |ws, cx| ws.retain_tabs(|i| i <= ix, cx))
-                            }),
-                    )
-                });
+                .item(
+                    PopupMenuItem::new("Close Others")
+                        .disabled(count < 2)
+                        .on_click(move |_, window, cx| {
+                            b.update(cx, |ws, cx| {
+                                ws.request_retain_tabs(move |i| i == ix, window, cx)
+                            })
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Close All").on_click(move |_, window, cx| {
+                        c.update(cx, |ws, cx| ws.request_retain_tabs(|_| false, window, cx))
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new("Close to the Right")
+                        .disabled(ix + 1 >= count)
+                        .on_click(move |_, window, cx| {
+                            d.update(cx, |ws, cx| {
+                                ws.request_retain_tabs(move |i| i <= ix, window, cx)
+                            })
+                        }),
+                )
+            });
         for (ix, kind) in self.tabs.iter().enumerate() {
             let ws_mid = cx.entity();
             let (icon, label) = match kind {
@@ -763,10 +799,14 @@ impl Workspace {
                         None => "Activity".to_string(),
                     },
                 ),
-                TabKind::Table(v, sid) => (
-                    IconName::Table,
-                    self.tab_label(&v.read(cx).table().name, *sid),
-                ),
+                TabKind::Table(v, sid) => {
+                    let view = v.read(cx);
+                    let mut label = self.tab_label(&view.table().name, *sid);
+                    if view.pending(cx) > 0 {
+                        label.push_str(" •");
+                    }
+                    (IconName::Table, label)
+                }
                 TabKind::Settings(_) => (IconName::Settings2, "Settings".to_string()),
             };
             let tab = Tab::new()
@@ -779,13 +819,13 @@ impl Workspace {
                         .ghost()
                         .xsmall()
                         .icon(IconName::X)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            this.close_tab(ix, cx)
+                            this.request_close_tab(ix, window, cx)
                         })),
                 )
-                .on_mouse_down(MouseButton::Middle, move |_, _, cx| {
-                    ws_mid.update(cx, |ws, cx| ws.close_tab(ix, cx))
+                .on_mouse_down(MouseButton::Middle, move |_, window, cx| {
+                    ws_mid.update(cx, |ws, cx| ws.request_close_tab(ix, window, cx))
                 });
             bar = bar.child(tab);
         }
@@ -884,12 +924,33 @@ impl Render for Workspace {
         };
         v_flex()
             .size_full()
+            .track_focus(&self.focus_handle)
             .key_context("Workspace")
             .on_action(
                 cx.listener(|this, _: &OpenPalette, window, cx| this.open_palette(window, cx)),
             )
             .on_action(|_: &ToggleFullscreen, window, _| window.toggle_fullscreen())
             .on_action(|_: &crate::CloseWindow, window, _| window.remove_window())
+            .on_action(cx.listener(|this, _: &NewTab, window, cx| {
+                let q = this.new_query(window, cx);
+                let handle = q.read(cx).editor_focus(cx);
+                window.focus(&handle, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
+                if this.tabs.is_empty() {
+                    if cfg!(target_os = "macos") {
+                        window.remove_window();
+                    }
+                } else {
+                    this.request_close_tab(this.active_tab, window, cx);
+                }
+            }))
+            .on_action(
+                cx.listener(|this, _: &NextTab, window, cx| this.step_active_tab(1, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &PrevTab, window, cx| this.step_active_tab(-1, window, cx)),
+            )
             .rounded_tl(radii.top_left)
             .rounded_tr(radii.top_right)
             .rounded_bl(radii.bottom_left)
