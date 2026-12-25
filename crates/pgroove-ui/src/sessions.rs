@@ -1,10 +1,12 @@
 use std::sync::Arc;
 
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
 use pgroove_core::data::TableRef;
 use pgroove_core::session::ActiveTab;
 use pgroove_core::{ConnectionProfile, connect::connect_monitored};
 
+use crate::dialogs::DialogActions;
 use crate::mode::ReadOnlyMode;
 use crate::query_tab::QueryTab;
 use crate::schema_tree::SchemaTree;
@@ -112,6 +114,9 @@ impl Workspace {
         profile: ConnectionProfile,
         cx: &mut Context<Self>,
     ) -> usize {
+        self.collapsed_connections.remove(&profile.name);
+        self.collapsed_databases
+            .remove(&(profile.name.clone(), profile.database.clone()));
         if let Some(s) = self
             .sessions
             .iter()
@@ -276,7 +281,18 @@ impl Workspace {
 
     /// Closes one open database and the tabs that belong to it.
     pub(crate) fn close_session(&mut self, id: usize, cx: &mut Context<Self>) {
+        let closed_key = self
+            .session(id)
+            .map(|s| (s.profile.name.clone(), s.profile.database.clone()));
+        if let Some(key) = &closed_key {
+            self.collapsed_databases.remove(key);
+        }
         self.sessions.retain(|s| s.id != id);
+        if let Some((name, _)) = closed_key
+            && !self.sessions.iter().any(|s| s.profile.name == name)
+        {
+            self.collapsed_connections.remove(&name);
+        }
         self.tabs.retain(|t| match t {
             TabKind::Table(_, s) | TabKind::Activity(_, s) => *s != id,
             TabKind::Query(..) | TabKind::Settings(_) => true,
@@ -298,6 +314,7 @@ impl Workspace {
 
     /// Closes every open database of a connection profile.
     pub(crate) fn close_profile(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.collapsed_connections.remove(name);
         let ids: Vec<usize> = self
             .sessions
             .iter()
@@ -307,6 +324,94 @@ impl Workspace {
         for id in ids {
             self.close_session(id, cx);
         }
+    }
+
+    /// Disconnects one session, confirming first if any of its open table tabs have staged edits.
+    pub(crate) fn request_close_session(
+        &mut self,
+        id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirm_disconnect_sessions(vec![id], window, cx);
+    }
+
+    /// Disconnects every open database of `name`, confirming first if staged edits would be lost.
+    pub(crate) fn request_close_profile(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ids: Vec<usize> = self
+            .sessions
+            .iter()
+            .filter(|s| s.profile.name == name)
+            .map(|s| s.id)
+            .collect();
+        self.confirm_disconnect_sessions(ids, window, cx);
+    }
+
+    /// Disconnects every open database belonging to connections in group `key`.
+    pub(crate) fn request_close_group(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ids: Vec<usize> = self
+            .sessions
+            .iter()
+            .filter(|s| s.profile.group.trim().to_lowercase() == key)
+            .map(|s| s.id)
+            .collect();
+        self.confirm_disconnect_sessions(ids, window, cx);
+    }
+
+    fn confirm_disconnect_sessions(
+        &mut self,
+        ids: Vec<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if ids.is_empty() {
+            return;
+        }
+        let closing: Vec<(String, usize)> = self
+            .tabs
+            .iter()
+            .filter_map(|t| match t {
+                TabKind::Table(v, sid) if ids.contains(sid) => {
+                    let view = v.read(cx);
+                    Some((view.table().name.clone(), view.pending(cx)))
+                }
+                _ => None,
+            })
+            .collect();
+        if let Some(prompt) = crate::tabs::pending_edits_summary(&closing) {
+            let ws = cx.entity();
+            let prompt = prompt.replace('?', " and disconnect?");
+            window.open_dialog(cx, move |dialog, _, _| {
+                let (ws, ids) = (ws.clone(), ids.clone());
+                dialog
+                    .title("Unsaved edits")
+                    .child(div().text_sm().child(prompt.clone()))
+                    .actions("Discard & disconnect", true, move |_, window, cx| {
+                        ws.update(cx, |this, cx| {
+                            for id in &ids {
+                                this.close_session(*id, cx);
+                            }
+                            this.focus_initial(window, cx);
+                        });
+                        true
+                    })
+            });
+            return;
+        }
+        for id in ids {
+            self.close_session(id, cx);
+        }
+        self.focus_initial(window, cx);
     }
 
     /// Binds query tabs that have no database yet to a newly ready one.

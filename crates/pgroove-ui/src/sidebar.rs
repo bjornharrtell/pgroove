@@ -81,6 +81,57 @@ fn row_tip(kind: ObjectKind, size: Option<i64>, on_table: Option<&str>) -> Strin
     }
 }
 
+/// Whether a connection profile matches a lowercase sidebar filter.
+pub(crate) fn profile_matches_filter(profile: &ConnectionProfile, filter: &str) -> bool {
+    if filter.is_empty() {
+        return true;
+    }
+    [
+        profile.name.as_str(),
+        profile.group.as_str(),
+        profile.host.as_str(),
+        profile.database.as_str(),
+    ]
+    .iter()
+    .any(|field| field.to_lowercase().contains(filter))
+}
+
+/// Hover tooltip for a connection row: endpoint details plus current session status.
+fn connection_tooltip(
+    profile: &ConnectionProfile,
+    open: usize,
+    ready: usize,
+    failed: usize,
+) -> String {
+    let endpoint = format!(
+        "{}@{}:{}/{}",
+        profile.user, profile.host, profile.port, profile.database
+    );
+    let state = if open == 0 {
+        "disconnected · click to connect".to_string()
+    } else if ready > 1 {
+        format!("connected ({ready} databases) · click to fold")
+    } else if ready == 1 {
+        "connected · click to fold".to_string()
+    } else if failed > 0 {
+        "connection failed · click to fold".to_string()
+    } else {
+        "connecting…".to_string()
+    };
+    format!("{endpoint} · {state}")
+}
+
+/// Hover tooltip for a database row.
+fn database_tooltip(status: Option<&SessionStatus>, collapsed: bool) -> &'static str {
+    match status {
+        None => "Click to connect",
+        Some(SessionStatus::Failed(_)) => "Connection failed · click to reconnect",
+        Some(SessionStatus::Connecting) => "Connecting…",
+        Some(SessionStatus::Ready { .. }) if collapsed => "Connected · click to expand",
+        Some(SessionStatus::Ready { .. }) => "Connected · click to collapse (stays connected)",
+    }
+}
+
 #[derive(Clone)]
 enum SidebarItem {
     /// Header of a group of connections (only when there are several groups).
@@ -90,6 +141,7 @@ enum SidebarItem {
         /// Name to show; empty for connections without a group.
         label: String,
         count: usize,
+        active: usize,
         collapsed: bool,
     },
     Connection(usize, ConnectionProfile),
@@ -468,16 +520,43 @@ impl Workspace {
         }
     }
 
-    fn connection_row(&self, i: usize, p: ConnectionProfile, cx: &mut Context<Self>) -> AnyElement {
+    fn connection_row(
+        &self,
+        i: usize,
+        p: ConnectionProfile,
+        filtering: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme().clone();
-        let is_active = self.sessions.iter().any(|s| s.profile.name == p.name);
-        let connected = self
+        let open_sessions: Vec<&DbSession> = self
             .sessions
             .iter()
-            .any(|s| s.profile.name == p.name && s.client.is_some());
-        let (pc, pe, pd) = (p.clone(), p.clone(), p.name.clone());
+            .filter(|s| s.profile.name == p.name)
+            .collect();
+        let open_count = open_sessions.len();
+        let is_active = open_count > 0;
+        let ready_count = open_sessions
+            .iter()
+            .filter(|s| matches!(s.status, SessionStatus::Ready { .. }))
+            .count();
+        let failed_count = open_sessions
+            .iter()
+            .filter(|s| matches!(s.status, SessionStatus::Failed(_)))
+            .count();
+        let is_expanded = is_active && (filtering || !self.collapsed_connections.contains(&p.name));
+        let icon_color = if ready_count > 0 {
+            theme.success
+        } else if failed_count > 0 {
+            theme.danger
+        } else if is_active {
+            theme.warning
+        } else {
+            theme.muted_foreground
+        };
+        let tip = connection_tooltip(&p, open_count, ready_count, failed_count);
+        let (pc, pe, pd, pdisc) = (p.clone(), p.clone(), p.name.clone(), p.name.clone());
         let hover = theme.sidebar_accent;
-        let (menu_this, menu_name) = (cx.entity(), p.name.clone());
+        let (menu_this, menu_profile) = (cx.entity(), p.clone());
         self.tree_row(("conn", i), 0, cx)
             .group("conn-row")
             .gap_1()
@@ -485,7 +564,7 @@ impl Workspace {
             .hover(move |d| d.bg(hover))
             .when(is_active, |d| d.bg(theme.sidebar_accent))
             .child(
-                Icon::new(if connected {
+                Icon::new(if is_expanded {
                     IconName::ChevronDown
                 } else {
                     IconName::ChevronRight
@@ -493,15 +572,7 @@ impl Workspace {
                 .size_4()
                 .text_color(theme.muted_foreground),
             )
-            .child(
-                Icon::new(IconName::Server)
-                    .size_4()
-                    .text_color(if connected {
-                        theme.success
-                    } else {
-                        theme.muted_foreground
-                    }),
-            )
+            .child(Icon::new(IconName::Server).size_4().text_color(icon_color))
             .child(div().flex_1().truncate().child(p.name.clone()))
             .children(p.color.map(|c| {
                 div()
@@ -514,6 +585,19 @@ impl Workspace {
                 h_flex()
                     .invisible()
                     .group_hover("conn-row", |d| d.visible())
+                    .when(is_active, |d| {
+                        d.child(
+                            Button::new(("disc", i))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Unplug)
+                                .tooltip("Disconnect")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.request_close_profile(pdisc.clone(), window, cx)
+                                })),
+                        )
+                    })
                     .child(
                         Button::new(("edit", i))
                             .ghost()
@@ -537,19 +621,66 @@ impl Workspace {
                             })),
                     ),
             )
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if is_active {
-                    this.close_profile(&pc.name, cx)
+                    this.toggle_connection_fold(&pc.name, cx);
                 } else {
                     this.open_session(pc.clone(), cx);
                 }
             }))
             .context_menu(move |menu, _, _| {
-                let (this, name) = (menu_this.clone(), menu_name.clone());
-                // Nothing to refresh until a database of this connection is open.
-                menu.item(PopupMenuItem::new("Refresh").disabled(!connected).on_click(
-                    move |_, _, cx| this.update(cx, |ws, cx| ws.refresh_connection(&name, cx)),
-                ))
+                let (conn_this, ref_this, edit_this, dup_this, del_this) = (
+                    menu_this.clone(),
+                    menu_this.clone(),
+                    menu_this.clone(),
+                    menu_this.clone(),
+                    menu_this.clone(),
+                );
+                let (p_conn, p_ref, p_edit, p_dup, p_del) = (
+                    menu_profile.clone(),
+                    menu_profile.name.clone(),
+                    menu_profile.clone(),
+                    menu_profile.clone(),
+                    menu_profile.name.clone(),
+                );
+                let menu = if is_active {
+                    menu.item(
+                        PopupMenuItem::new("Disconnect").on_click(move |_, window, cx| {
+                            conn_this.update(cx, |ws, cx| {
+                                ws.request_close_profile(p_conn.name.clone(), window, cx)
+                            })
+                        }),
+                    )
+                } else {
+                    menu.item(PopupMenuItem::new("Connect").on_click(move |_, _, cx| {
+                        conn_this.update(cx, |ws, cx| {
+                            ws.open_session(p_conn.clone(), cx);
+                        })
+                    }))
+                };
+                menu.item(
+                    PopupMenuItem::new("Refresh")
+                        .disabled(ready_count == 0)
+                        .on_click(move |_, _, cx| {
+                            ref_this.update(cx, |ws, cx| ws.refresh_connection(&p_ref, cx))
+                        }),
+                )
+                .separator()
+                .item(PopupMenuItem::new("Edit…").on_click(move |_, window, cx| {
+                    edit_this.update(cx, |ws, cx| ws.open_form(Some(p_edit.clone()), window, cx))
+                }))
+                .item(
+                    PopupMenuItem::new("Duplicate…").on_click(move |_, window, cx| {
+                        dup_this
+                            .update(cx, |ws, cx| ws.duplicate_profile(p_dup.clone(), window, cx))
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new("Delete…").on_click(move |_, window, cx| {
+                        del_this.update(cx, |ws, cx| ws.confirm_delete(p_del.clone(), window, cx))
+                    }),
+                )
             })
             .into_any_element()
     }
@@ -559,19 +690,36 @@ impl Workspace {
         i: usize,
         profile: ConnectionProfile,
         session: Option<usize>,
+        filtering: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
         let hover = theme.sidebar_accent;
+        let status = session.and_then(|id| self.session(id)).map(|s| &s.status);
         let open = session.is_some();
+        let ready = matches!(status, Some(SessionStatus::Ready { .. }));
+        let failed = matches!(status, Some(SessionStatus::Failed(_)));
+        let collapsed = self
+            .collapsed_databases
+            .contains(&(profile.name.clone(), profile.database.clone()));
+        let expanded = open && (filtering || !collapsed);
+        let icon_color = match status {
+            Some(SessionStatus::Ready { .. }) => theme.success,
+            Some(SessionStatus::Failed(_)) => theme.danger,
+            Some(SessionStatus::Connecting) => theme.warning,
+            None => theme.muted_foreground,
+        };
+        let tip = database_tooltip(status, collapsed);
         let name = profile.database.clone();
+        let fold_key = (profile.name.clone(), profile.database.clone());
         let menu_this = cx.entity();
         let mut row = self
             .tree_row(("database", i), 1, cx)
+            .group("db-row")
             .cursor_pointer()
             .hover(move |d| d.bg(hover))
             .child(
-                Icon::new(if open {
+                Icon::new(if expanded {
                     IconName::ChevronDown
                 } else {
                     IconName::ChevronRight
@@ -582,27 +730,34 @@ impl Workspace {
             .child(
                 Icon::new(IconName::Database)
                     .size_4()
-                    .text_color(theme.muted_foreground),
+                    .text_color(icon_color),
             )
-            .child(div().truncate().child(name))
-            .tooltip(move |window, cx| {
-                Tooltip::new(if open {
-                    "Close this database"
-                } else {
-                    "Open this database"
-                })
-                .build(window, cx)
+            .child(div().flex_1().truncate().child(name))
+            .when_some(session, |d, id| {
+                d.child(
+                    h_flex()
+                        .invisible()
+                        .group_hover("db-row", |d| d.visible())
+                        .child(
+                            Button::new(("db-disc", i))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Unplug)
+                                .tooltip("Disconnect this database")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.request_close_session(id, window, cx)
+                                })),
+                        ),
+                )
             })
+            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
             .on_click(cx.listener(move |this, _, _, cx| match session {
-                Some(id)
-                    if matches!(
-                        this.session(id).map(|s| &s.status),
-                        Some(SessionStatus::Failed(_))
-                    ) =>
-                {
+                Some(id) if failed => {
+                    this.collapsed_databases.remove(&fold_key);
                     this.reconnect_session(id, cx);
                 }
-                Some(id) => this.close_session(id, cx),
+                Some(_) => this.toggle_database_fold(&fold_key.0, &fold_key.1, cx),
                 None => {
                     this.open_session(profile.clone(), cx);
                 }
@@ -611,24 +766,26 @@ impl Workspace {
             row = row.font_weight(FontWeight::MEDIUM);
         }
         row.context_menu(move |menu, _, _| {
-            let (open_this, refresh_this, reconnect_this) =
-                (menu_this.clone(), menu_this.clone(), menu_this.clone());
+            let (open_this, refresh_this, reconnect_this, disc_this) = (
+                menu_this.clone(),
+                menu_this.clone(),
+                menu_this.clone(),
+                menu_this.clone(),
+            );
             // A database that is not open has no connection to run a query on, and no tree to
             // refresh.
-            menu.item(
-                PopupMenuItem::new("Open query")
-                    .disabled(session.is_none())
-                    .on_click(move |_, window, cx| {
-                        if let Some(id) = session {
-                            open_this.update(cx, |ws, cx| {
-                                ws.open_tab_here(id, window, cx);
-                            })
-                        }
-                    }),
-            )
+            menu.item(PopupMenuItem::new("Open query").disabled(!ready).on_click(
+                move |_, window, cx| {
+                    if let Some(id) = session {
+                        open_this.update(cx, |ws, cx| {
+                            ws.open_tab_here(id, window, cx);
+                        })
+                    }
+                },
+            ))
             .item(
                 PopupMenuItem::new("Refresh")
-                    .disabled(session.is_none())
+                    .disabled(!ready)
                     .on_click(move |_, _, cx| {
                         if let Some(id) = session {
                             refresh_this.update(cx, |ws, cx| ws.refresh_session(id, cx))
@@ -644,39 +801,76 @@ impl Workspace {
                         }
                     }),
             )
+            .item(
+                PopupMenuItem::new("Disconnect")
+                    .disabled(session.is_none())
+                    .on_click(move |_, window, cx| {
+                        if let Some(id) = session {
+                            disc_this.update(cx, |ws, cx| ws.request_close_session(id, window, cx))
+                        }
+                    }),
+            )
         })
         .into_any_element()
     }
 
     /// The rows of the sidebar tree, top to bottom.
-    fn sidebar_items(&self) -> Vec<SidebarItem> {
-        let mut items: Vec<SidebarItem> = Vec::new();
+    fn sidebar_items(&self, cx: &App) -> Vec<SidebarItem> {
+        let filter = self.tree_filter.read(cx).value().trim().to_lowercase();
+        let filtering = !filter.is_empty();
         let profiles = self.store.profiles();
+        let ordered: Vec<(usize, ConnectionProfile)> =
+            pgroove_core::profile::grouped_order(profiles)
+                .into_iter()
+                .filter_map(|(i, p)| {
+                    let open: Vec<&DbSession> = self
+                        .sessions
+                        .iter()
+                        .filter(|s| s.profile.name == p.name)
+                        .collect();
+                    if self.connected_only && open.is_empty() {
+                        return None;
+                    }
+                    if filtering {
+                        let matches_profile = profile_matches_filter(p, &filter);
+                        let matches_open = open.iter().any(|s| {
+                            s.profile.database.to_lowercase().contains(&filter)
+                                || s.tree.has_filter_matches()
+                        });
+                        if !matches_profile && !matches_open {
+                            return None;
+                        }
+                    }
+                    Some((i, p.clone()))
+                })
+                .collect();
         let grouped = pgroove_core::profile::has_several_groups(profiles);
+        let mut items: Vec<SidebarItem> = Vec::new();
         let mut current: Option<String> = None;
-        for (i, p) in pgroove_core::profile::grouped_order(profiles)
-            .into_iter()
-            .map(|(i, p)| (i, p.clone()))
-        {
+        for (i, p) in &ordered {
             if grouped {
                 let key = p.group.trim().to_lowercase();
                 if current.as_ref() != Some(&key) {
-                    let count = profiles
+                    let group_members: Vec<&ConnectionProfile> = ordered
                         .iter()
+                        .map(|(_, q)| q)
                         .filter(|q| q.group.trim().to_lowercase() == key)
+                        .collect();
+                    let active = group_members
+                        .iter()
+                        .filter(|q| self.sessions.iter().any(|s| s.profile.name == q.name))
                         .count();
+                    let collapsed = !filtering && self.collapsed_groups.contains(&key);
                     items.push(SidebarItem::Group {
-                        collapsed: self.collapsed_groups.contains(&key),
+                        collapsed,
                         label: p.group.trim().to_string(),
-                        count,
+                        count: group_members.len(),
+                        active,
                         key: key.clone(),
                     });
-                    current = Some(key);
+                    current = Some(key.clone());
                 }
-                if self
-                    .collapsed_groups
-                    .contains(&p.group.trim().to_lowercase())
-                {
+                if !filtering && self.collapsed_groups.contains(&key) {
                     continue;
                 }
             }
@@ -685,8 +879,8 @@ impl Workspace {
                 .iter()
                 .filter(|s| s.profile.name == p.name)
                 .collect();
-            items.push(SidebarItem::Connection(i, p.clone()));
-            if open.is_empty() {
+            items.push(SidebarItem::Connection(*i, p.clone()));
+            if open.is_empty() || (!filtering && self.collapsed_connections.contains(&p.name)) {
                 continue;
             }
             let mut names: std::collections::BTreeSet<String> =
@@ -698,6 +892,13 @@ impl Workspace {
             }
             for name in names {
                 let session = open.iter().find(|s| s.profile.database == name);
+                if filtering
+                    && !profile_matches_filter(p, &filter)
+                    && !name.to_lowercase().contains(&filter)
+                    && !session.is_some_and(|s| s.tree.has_filter_matches())
+                {
+                    continue;
+                }
                 items.push(SidebarItem::Database {
                     profile: ConnectionProfile {
                         database: name.clone(),
@@ -705,7 +906,13 @@ impl Workspace {
                     },
                     session: session.map(|s| s.id),
                 });
-                if let Some(s) = session {
+                let db_collapsed = !filtering
+                    && self
+                        .collapsed_databases
+                        .contains(&(p.name.clone(), name.clone()));
+                if let Some(s) = session
+                    && !db_collapsed
+                {
                     match &s.status {
                         SessionStatus::Connecting => {
                             items.push(SidebarItem::Note("Connecting…".into()))
@@ -736,13 +943,20 @@ impl Workspace {
     }
 
     /// Whether a sidebar row is expanded (`None` for rows that can't expand).
-    fn item_expanded(&self, item: &SidebarItem) -> Option<bool> {
+    fn item_expanded(&self, item: &SidebarItem, filtering: bool) -> Option<bool> {
         match item {
             SidebarItem::Group { collapsed, .. } => Some(!collapsed),
             SidebarItem::Connection(_, p) => {
-                Some(self.sessions.iter().any(|s| s.profile.name == p.name))
+                let active = self.sessions.iter().any(|s| s.profile.name == p.name);
+                Some(active && (filtering || !self.collapsed_connections.contains(&p.name)))
             }
-            SidebarItem::Database { session, .. } => Some(session.is_some()),
+            SidebarItem::Database { profile, session } => Some(
+                session.is_some()
+                    && (filtering
+                        || !self
+                            .collapsed_databases
+                            .contains(&(profile.name.clone(), profile.database.clone()))),
+            ),
             SidebarItem::Tree(
                 _,
                 _,
@@ -754,19 +968,29 @@ impl Workspace {
         }
     }
 
-    /// Does what clicking the row does.
+    /// Does what clicking the row does (never disconnects an open session).
     fn activate_item(&mut self, item: &SidebarItem, window: &mut Window, cx: &mut Context<Self>) {
         match item {
             SidebarItem::Group { key, .. } => self.toggle_group(key.clone(), cx),
             SidebarItem::Connection(_, p) => {
                 if self.sessions.iter().any(|s| s.profile.name == p.name) {
-                    self.close_profile(&p.name, cx);
+                    self.toggle_connection_fold(&p.name, cx);
                 } else {
                     self.open_session(p.clone(), cx);
                 }
             }
             SidebarItem::Database { profile, session } => match session {
-                Some(id) => self.close_session(*id, cx),
+                Some(id)
+                    if matches!(
+                        self.session(*id).map(|s| &s.status),
+                        Some(SessionStatus::Failed(_))
+                    ) =>
+                {
+                    self.collapsed_databases
+                        .remove(&(profile.name.clone(), profile.database.clone()));
+                    self.reconnect_session(*id, cx);
+                }
+                Some(_) => self.toggle_database_fold(&profile.name, &profile.database, cx),
                 None => {
                     self.open_session(profile.clone(), cx);
                 }
@@ -807,7 +1031,7 @@ impl Workspace {
     }
 
     fn move_cursor(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let len = self.sidebar_items().len();
+        let len = self.sidebar_items(cx).len();
         self.cursor = step_cursor(self.cursor, len, delta);
         if let Some(c) = self.cursor {
             self.sidebar_scroll
@@ -818,13 +1042,55 @@ impl Workspace {
 
     /// Right and left arrows: expand a collapsed row, or collapse an expanded one.
     fn expand_cursor(&mut self, expand: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let items = self.sidebar_items();
+        let filtering = !self.tree_filter.read(cx).value().trim().is_empty();
+        let items = self.sidebar_items(cx);
         let Some(item) = self.cursor.and_then(|c| items.get(c)) else {
             return;
         };
-        if self.item_expanded(item) == Some(!expand) {
+        if self.item_expanded(item, filtering) == Some(!expand) {
+            if !expand
+                && let SidebarItem::Database {
+                    profile,
+                    session: Some(_),
+                } = item
+            {
+                self.toggle_database_fold(&profile.name, &profile.database, cx);
+                return;
+            }
             self.activate_item(item, window, cx);
         }
+    }
+
+    pub(crate) fn toggle_connection_fold(&mut self, name: &str, cx: &mut Context<Self>) {
+        if !self.collapsed_connections.remove(name) {
+            self.collapsed_connections.insert(name.to_string());
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_database_fold(&mut self, name: &str, db: &str, cx: &mut Context<Self>) {
+        let key = (name.to_string(), db.to_string());
+        if !self.collapsed_databases.remove(&key) {
+            self.collapsed_databases.insert(key);
+        }
+        cx.notify();
+    }
+
+    /// Folds every expanded connection, database, and schema in the tree without disconnecting.
+    pub(crate) fn collapse_all_sidebar(&mut self, cx: &mut Context<Self>) {
+        for s in &mut self.sessions {
+            self.collapsed_connections.insert(s.profile.name.clone());
+            self.collapsed_databases
+                .insert((s.profile.name.clone(), s.profile.database.clone()));
+            s.tree.collapse_all();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_connected_only(&mut self, cx: &mut Context<Self>) {
+        self.connected_only = !self.connected_only;
+        self.cursor = None;
+        cx.notify();
     }
 
     fn toggle_group(&mut self, key: String, cx: &mut Context<Self>) {
@@ -835,12 +1101,14 @@ impl Workspace {
         cx.notify();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn group_row(
         &self,
         ix: usize,
         key: &str,
         label: &str,
         count: usize,
+        active: usize,
         collapsed: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -848,6 +1116,13 @@ impl Workspace {
         let key = key.to_string();
         let hover = theme.sidebar_accent;
         let label = if label.is_empty() { "Ungrouped" } else { label };
+        let menu_this = cx.entity();
+        let (menu_key, disc_key) = (key.clone(), key.clone());
+        let count_label = if active > 0 {
+            format!("{active}/{count}")
+        } else {
+            count.to_string()
+        };
         // Looks like an accordion header (title left, chevron right, ruled between groups);
         // the rows stay in the virtualized list, which an accordion's content could not be.
         // The list assumes every row is the same height, so the header keeps that height; a
@@ -873,11 +1148,20 @@ impl Workspace {
                             .font_weight(FontWeight::MEDIUM)
                             .child(label.to_string()),
                     )
+                    .when(active > 0, |d| {
+                        d.child(
+                            div()
+                                .size(px(6.))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(theme.success),
+                        )
+                    })
                     .child(
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(count.to_string()),
+                            .child(count_label),
                     )
                     .child(
                         Icon::new(IconName::ChevronDown)
@@ -886,17 +1170,48 @@ impl Workspace {
                             .text_color(theme.muted_foreground)
                             .rotate(percentage(if collapsed { 0. } else { 0.5 })),
                     )
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.toggle_group(key.clone(), cx)),
-                    ),
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_group(key.clone(), cx)))
+                    .context_menu(move |menu, _, _| {
+                        let (tog_this, disc_this) = (menu_this.clone(), menu_this.clone());
+                        let (tk, dk) = (menu_key.clone(), disc_key.clone());
+                        menu.item(
+                            PopupMenuItem::new(if collapsed { "Expand" } else { "Collapse" })
+                                .on_click(move |_, _, cx| {
+                                    tog_this.update(cx, |ws, cx| ws.toggle_group(tk.clone(), cx))
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("Disconnect all")
+                                .disabled(active == 0)
+                                .on_click(move |_, window, cx| {
+                                    disc_this.update(cx, |ws, cx| {
+                                        ws.request_close_group(&dk, window, cx)
+                                    })
+                                }),
+                        )
+                    }),
             )
             .into_any_element()
     }
 
     pub(crate) fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let items = self.sidebar_items();
+        let filtering = !self.tree_filter.read(cx).value().trim().is_empty();
+        let active_conns: std::collections::HashSet<&str> = self
+            .sessions
+            .iter()
+            .map(|s| s.profile.name.as_str())
+            .collect();
+        let active_count = active_conns.len();
+        let items = self.sidebar_items(cx);
         let empty = items.is_empty();
+        let empty_text = if self.store.profiles().is_empty() {
+            "Add a connection to get started."
+        } else if self.connected_only && active_count == 0 {
+            "No active connections."
+        } else {
+            "No matching connections or objects."
+        };
         let items = Rc::new(items);
         let count = items.len();
         let list = uniform_list(
@@ -913,11 +1228,14 @@ impl Workspace {
                                 key,
                                 label,
                                 count,
+                                active,
                                 collapsed,
-                            } => this.group_row(ix, key, label, *count, *collapsed, cx),
-                            SidebarItem::Connection(i, p) => this.connection_row(*i, p.clone(), cx),
+                            } => this.group_row(ix, key, label, *count, *active, *collapsed, cx),
+                            SidebarItem::Connection(i, p) => {
+                                this.connection_row(*i, p.clone(), filtering, cx)
+                            }
                             SidebarItem::Database { profile, session } => {
-                                this.database_row(ix, profile.clone(), *session, cx)
+                                this.database_row(ix, profile.clone(), *session, filtering, cx)
                             }
                             SidebarItem::Tree(sid, j, r) => {
                                 this.render_tree_item(*sid, *j, r.clone(), cx)
@@ -968,10 +1286,24 @@ impl Workspace {
                 .p_3()
                 .text_sm()
                 .text_color(theme.muted_foreground)
-                .child("Add a connection to get started.")
+                .child(empty_text)
                 .into_any_element()
         } else {
             list.into_any_element()
+        };
+        let conn_only_btn = Button::new("connected-only")
+            .xsmall()
+            .icon(IconName::Plug)
+            .tooltip(if self.connected_only {
+                "Showing connected only · click to show all"
+            } else {
+                "Show connected only"
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_connected_only(cx)));
+        let conn_only_btn = if self.connected_only {
+            conn_only_btn.outline()
+        } else {
+            conn_only_btn.ghost()
         };
         v_flex()
             .size_full()
@@ -980,7 +1312,7 @@ impl Workspace {
             .on_action(cx.listener(|this, _: &SidebarUp, _, cx| this.move_cursor(-1, cx)))
             .on_action(cx.listener(|this, _: &SidebarDown, _, cx| this.move_cursor(1, cx)))
             .on_action(cx.listener(|this, _: &SidebarActivate, window, cx| {
-                let items = this.sidebar_items();
+                let items = this.sidebar_items(cx);
                 if let Some(item) = this.cursor.and_then(|c| items.get(c)) {
                     this.activate_item(item, window, cx);
                 }
@@ -1001,14 +1333,40 @@ impl Workspace {
                     .justify_between()
                     .items_center()
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("Connections"),
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Connections"),
+                            )
+                            .when(active_count > 0, |d| {
+                                d.child(div().size(px(6.)).rounded_full().bg(theme.success))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(active_count.to_string()),
+                                    )
+                            }),
                     )
                     .child(
                         h_flex()
                             .gap_0p5()
+                            .child(conn_only_btn)
+                            .child(
+                                Button::new("collapse-all")
+                                    .ghost()
+                                    .xsmall()
+                                    .disabled(active_count == 0)
+                                    .icon(IconName::ChevronsDownUp)
+                                    .tooltip("Collapse all (keeps connections open)")
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.collapse_all_sidebar(cx)),
+                                    ),
+                            )
                             .child(
                                 Button::new("refresh-tree")
                                     .ghost()
@@ -1033,7 +1391,7 @@ impl Workspace {
                 div()
                     .px_2()
                     .pb_2()
-                    .child(Input::new(&self.tree_filter).small()),
+                    .child(Input::new(&self.tree_filter).small().cleanable(true)),
             )
             .child(
                 div()
@@ -1122,5 +1480,52 @@ mod tests {
         // A parent's icon sits after its chevron; its leaf rows start at the same x.
         assert_eq!(leaf_indent(3), 10. + 3. * 16. + 22.);
         assert!(leaf_indent(3) > leaf_indent(2));
+    }
+
+    #[test]
+    fn profile_filter_matches_name_group_host_and_database() {
+        let p = pgroove_core::ConnectionProfile {
+            name: "Prod EU".into(),
+            group: "Production".into(),
+            host: "db-eu.internal".into(),
+            database: "billing".into(),
+            ..Default::default()
+        };
+        assert!(super::profile_matches_filter(&p, ""));
+        assert!(super::profile_matches_filter(&p, "prod"));
+        assert!(super::profile_matches_filter(&p, "production"));
+        assert!(super::profile_matches_filter(&p, "db-eu"));
+        assert!(super::profile_matches_filter(&p, "bill"));
+        assert!(!super::profile_matches_filter(&p, "staging"));
+    }
+
+    #[test]
+    fn tooltips_describe_connection_and_database_lifecycle() {
+        let p = pgroove_core::ConnectionProfile {
+            name: "local".into(),
+            user: "alice".into(),
+            host: "127.0.0.1".into(),
+            port: 5432,
+            database: "app".into(),
+            ..Default::default()
+        };
+        assert!(super::connection_tooltip(&p, 0, 0, 0).contains("disconnected"));
+        assert!(super::connection_tooltip(&p, 1, 1, 0).contains("connected · click to fold"));
+        assert!(super::connection_tooltip(&p, 2, 2, 0).contains("2 databases"));
+        assert!(super::connection_tooltip(&p, 1, 0, 1).contains("connection failed"));
+        assert!(super::connection_tooltip(&p, 1, 0, 0).contains("connecting"));
+
+        let ready = crate::sessions::SessionStatus::Ready {
+            version: "16.0".into(),
+        };
+        let failed = crate::sessions::SessionStatus::Failed("refused".into());
+        assert!(super::database_tooltip(None, false).contains("connect"));
+        assert!(super::database_tooltip(Some(&failed), false).contains("reconnect"));
+        assert!(
+            super::database_tooltip(Some(&crate::sessions::SessionStatus::Connecting), false)
+                .contains("Connecting")
+        );
+        assert!(super::database_tooltip(Some(&ready), true).contains("expand"));
+        assert!(super::database_tooltip(Some(&ready), false).contains("stays connected"));
     }
 }

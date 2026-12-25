@@ -166,6 +166,26 @@ impl SchemaTree {
         self.filter = (!t.is_empty()).then_some(t);
     }
 
+    /// Folds every expanded schema and the extensions section without dropping loaded data.
+    pub fn collapse_all(&mut self) {
+        self.expanded.clear();
+        self.extensions_open = false;
+    }
+
+    /// Whether the active filter matches at least one schema or object (or is still loading).
+    pub fn has_filter_matches(&self) -> bool {
+        let Some(f) = &self.filter else {
+            return false;
+        };
+        match &self.all {
+            None | Some(Load::Loading) => true,
+            Some(Load::Failed(_)) => false,
+            Some(Load::Ready(v)) => v
+                .iter()
+                .any(|(s, o)| s.to_lowercase().contains(f) || o.name.to_lowercase().contains(f)),
+        }
+    }
+
     /// Whether a search is waiting for the full object list.
     pub fn needs_all_objects(&self) -> bool {
         self.filter.is_some() && self.all.is_none()
@@ -804,5 +824,19 @@ mod tests {
                 .iter()
                 .any(|r| matches!(r, Row::Message(m) if m.contains("extensions")))
         );
+
+        // collapse_all folds schemas and extensions without dropping loaded schemas.
+        t.collapse_all();
+        assert!(t.expanded_schemas().is_empty());
+        // has_filter_matches reflects loaded objects against the active filter.
+        assert!(!t.has_filter_matches());
+        t.set_filter("a");
+        assert!(t.has_filter_matches()); // still loading
+        t.set_all_objects(Ok(vec![("public".into(), obj("alpha"))]));
+        assert!(t.has_filter_matches());
+        t.set_filter("zzz");
+        assert!(!t.has_filter_matches());
+        t.set_all_objects(Err("failed".into()));
+        assert!(!t.has_filter_matches());
     }
 }

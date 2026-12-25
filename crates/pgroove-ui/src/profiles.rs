@@ -239,9 +239,31 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let initial = original.clone().unwrap_or_default();
+        let original_name = original.map(|p| p.name);
+        self.open_form_with(initial, original_name, window, cx);
+    }
+
+    /// Opens the new-connection form prefilled from an existing profile so it can be saved as a copy.
+    pub(crate) fn duplicate_profile(
+        &mut self,
+        profile: ConnectionProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut copy = profile;
+        copy.name = format!("{} (copy)", copy.name);
+        self.open_form_with(copy, None, window, cx);
+    }
+
+    fn open_form_with(
+        &mut self,
+        initial: ConnectionProfile,
+        original_name: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let form = ConnectionForm::new(&initial, window, cx);
         let this = cx.entity();
-        let original_name = original.map(|p| p.name);
         let title = if original_name.is_some() {
             "Edit connection"
         } else {

@@ -65,7 +65,7 @@ impl Workspace {
             }
             Disconnect => {
                 if let Some(sid) = self.focused_session(cx) {
-                    self.close_session(sid, cx);
+                    self.request_close_session(sid, window, cx);
                 }
             }
             CheckUpdates => self.check_updates(true, window, cx),

@@ -538,7 +538,7 @@ fn step_tab(active: usize, len: usize, delta: isize) -> usize {
 }
 
 /// Prompt asking whether to discard staged edits in closing tables, or `None` when clean.
-fn pending_edits_summary(tables: &[(String, usize)]) -> Option<String> {
+pub(crate) fn pending_edits_summary(tables: &[(String, usize)]) -> Option<String> {
     let dirty: Vec<(&str, usize)> = tables
         .iter()
         .filter(|(_, n)| *n > 0)

@@ -188,6 +188,10 @@ impl Fixture {
                 .collect()
         })
     }
+
+    fn sessions_len(&self, cx: &mut TestAppContext) -> usize {
+        self.read(cx, |ws, _| ws.sessions.len())
+    }
 }
 
 fn profile(name: &str, port: u16) -> ConnectionProfile {
@@ -370,6 +374,51 @@ fn a_live_session_browses_and_queries(cx: &mut TestAppContext) {
     });
     assert_eq!(f.tab_kinds(cx), ["query", "table", "activity"]);
     f.with(cx, |_, window, cx| window.close_dialog(cx));
+
+    // Disconnecting a session with staged edits also asks before closing tabs.
+    f.command(cx, PaletteCommand::Disconnect);
+    assert_eq!(f.sessions_len(cx), 1);
+    f.with(cx, |_, window, cx| window.close_dialog(cx));
+
+    // Folding the connection and collapsing all keeps the session and open tabs alive.
+    f.with(cx, |ws, _, cx| {
+        ws.toggle_connection_fold(&p.name, cx);
+        ws.toggle_database_fold(&p.name, &p.database, cx);
+    });
+    f.frame(cx);
+    assert_eq!(f.sessions_len(cx), 1);
+    assert_eq!(f.tab_kinds(cx), ["query", "table", "activity"]);
+    // Unfolding restores visibility, then collapse_all folds everything without closing tabs.
+    f.with(cx, |ws, _, cx| {
+        ws.toggle_connection_fold(&p.name, cx);
+        ws.toggle_database_fold(&p.name, &p.database, cx);
+    });
+    f.frame(cx);
+    f.with(cx, |ws, _, cx| ws.collapse_all_sidebar(cx));
+    f.frame(cx);
+    assert_eq!(f.sessions_len(cx), 1);
+    assert_eq!(f.tab_kinds(cx), ["query", "table", "activity"]);
+
+    // Filtering by a database/object name works while the session is open.
+    f.with(cx, |ws, window, cx| {
+        ws.tree_filter
+            .update(cx, |i, cx| i.set_value("pg_class", window, cx));
+        ws.apply_tree_filter(cx);
+    });
+    f.frame(cx);
+    f.with(cx, |ws, window, cx| {
+        ws.tree_filter
+            .update(cx, |i, cx| i.set_value(String::new(), window, cx));
+        ws.apply_tree_filter(cx);
+    });
+    f.frame(cx);
+
+    // Clear staged edit so disconnect proceeds cleanly after drop test.
+    f.with(cx, |ws, _, cx| {
+        if let TabKind::Table(v, _) = &ws.tabs[1] {
+            v.update(cx, |v, cx| v.stage_delete_row(0, cx));
+        }
+    });
 
     // Terminating the backend from SQL triggers drop detection on the session.
     let new_client = f.read(cx, |ws, _| ws.sessions[0].client.clone().unwrap());
@@ -614,4 +663,129 @@ fn startup_focus_and_tab_shortcuts_work_immediately(cx: &mut TestAppContext) {
 
     window.dispatch_action(crate::NewTab);
     assert_eq!(f.tab_kinds(cx), ["query"]);
+}
+
+#[gpui_kit::test]
+fn connection_tree_filters_groups_and_folds_without_disconnecting(cx: &mut TestAppContext) {
+    let mut prod = profile("Prod EU", 1);
+    prod.group = "Production".into();
+    prod.host = "prod.internal".into();
+    let mut dev = profile("Dev Local", 1);
+    dev.group = "Development".into();
+    let mut staging = profile("Staging", 1);
+    staging.group = "Development".into();
+
+    let mut f = open(cx, vec![prod.clone(), dev.clone(), staging]);
+    f.frame(cx);
+
+    // Connected-only with no active sessions renders the empty connected state.
+    f.with(cx, |ws, _, cx| ws.toggle_connected_only(cx));
+    f.frame(cx);
+    assert!(f.read(cx, |ws, _| ws.connected_only));
+
+    // Open one session (refused on port 1 -> Failed), then fold/unfold without closing it.
+    f.command(cx, PaletteCommand::Connect("Prod EU".into()));
+    f.wait(cx, "session to fail", |ws, _| {
+        ws.sessions
+            .iter()
+            .any(|s| matches!(s.status, SessionStatus::Failed(_)))
+    });
+    f.frame(cx);
+    f.with(cx, |ws, _, cx| ws.toggle_connection_fold("Prod EU", cx));
+    f.frame(cx);
+    assert_eq!(f.sessions_len(cx), 1);
+    assert!(f.read(cx, |ws, _| ws.collapsed_connections.contains("Prod EU")));
+
+    // Filtering by host/group/name narrows the tree and auto-expands matches.
+    f.with(cx, |ws, _, cx| ws.toggle_connected_only(cx));
+    f.with(cx, |ws, window, cx| {
+        ws.tree_filter
+            .update(cx, |i, cx| i.set_value("prod.internal", window, cx));
+        ws.apply_tree_filter(cx);
+    });
+    f.frame(cx);
+    f.with(cx, |ws, window, cx| {
+        ws.tree_filter
+            .update(cx, |i, cx| i.set_value("no-such-match", window, cx));
+        ws.apply_tree_filter(cx);
+    });
+    f.frame(cx);
+    f.with(cx, |ws, window, cx| {
+        ws.tree_filter
+            .update(cx, |i, cx| i.set_value(String::new(), window, cx));
+        ws.apply_tree_filter(cx);
+    });
+
+    // Duplicating a profile opens the prefilled form dialog.
+    f.with(cx, |ws, window, cx| {
+        ws.duplicate_profile(dev.clone(), window, cx)
+    });
+    f.frame(cx);
+    f.with(cx, |_, window, cx| window.close_dialog(cx));
+
+    // Keyboard navigation folds/unfolds groups, connections, and databases without disconnecting.
+    f.with(cx, |ws, window, cx| {
+        window.focus(&ws.sidebar_focus, cx);
+    });
+    {
+        let mut window = gpui_kit::VisualTestContext::from_window(f.window, cx);
+        // Row 0: Development group -> collapse then expand.
+        window.dispatch_action(crate::workspace::SidebarDown);
+        window.dispatch_action(crate::workspace::SidebarCollapse);
+        assert!(window.read_entity(&f.ws, |ws, _| {
+            ws.collapsed_groups.contains("development")
+        }));
+        window.dispatch_action(crate::workspace::SidebarExpand);
+        assert!(!window.read_entity(&f.ws, |ws, _| {
+            ws.collapsed_groups.contains("development")
+        }));
+        // Row 1: Dev Local (disconnected) -> expand connects it.
+        window.dispatch_action(crate::workspace::SidebarDown);
+        window.dispatch_action(crate::workspace::SidebarExpand);
+    }
+    f.wait(cx, "dev session to fail", |ws, _| {
+        ws.sessions
+            .iter()
+            .filter(|s| matches!(s.status, SessionStatus::Failed(_)))
+            .count()
+            == 2
+    });
+    {
+        let mut window = gpui_kit::VisualTestContext::from_window(f.window, cx);
+        // Active connection folds on SidebarCollapse without disconnecting.
+        window.dispatch_action(crate::workspace::SidebarCollapse);
+        assert_eq!(window.read_entity(&f.ws, |ws, _| ws.sessions.len()), 2);
+        assert!(window.read_entity(&f.ws, |ws, _| {
+            ws.collapsed_connections.contains("Dev Local")
+        }));
+        window.dispatch_action(crate::workspace::SidebarExpand);
+        assert!(!window.read_entity(&f.ws, |ws, _| {
+            ws.collapsed_connections.contains("Dev Local")
+        }));
+        // Next row is Dev Local's failed database: collapse folds it, activate reconnects it.
+        window.dispatch_action(crate::workspace::SidebarDown);
+        window.dispatch_action(crate::workspace::SidebarCollapse);
+        assert!(window.read_entity(&f.ws, |ws, _| {
+            ws.collapsed_databases
+                .contains(&("Dev Local".into(), "postgres".into()))
+        }));
+        window.dispatch_action(crate::workspace::SidebarActivate);
+        assert!(!window.read_entity(&f.ws, |ws, _| {
+            ws.collapsed_databases
+                .contains(&("Dev Local".into(), "postgres".into()))
+        }));
+    }
+    // Explicit profile disconnect closes only that profile (and no-ops on an idle one).
+    f.with(cx, |ws, window, cx| {
+        ws.request_close_profile("Staging".into(), window, cx);
+        ws.request_close_profile("Dev Local".into(), window, cx);
+    });
+    assert_eq!(f.sessions_len(cx), 1);
+
+    // Group disconnect closes remaining sessions in that group explicitly.
+    f.with(cx, |ws, window, cx| {
+        ws.request_close_group("production", window, cx)
+    });
+    assert_eq!(f.sessions_len(cx), 0);
+    assert!(f.read(cx, |ws, _| ws.collapsed_connections.is_empty()));
 }

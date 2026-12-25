@@ -69,6 +69,12 @@ pub struct Workspace {
     pub(crate) pending_expanded: Vec<SessionExpanded>,
     /// Connection groups folded in the sidebar (lowercase names).
     pub(crate) collapsed_groups: std::collections::BTreeSet<String>,
+    /// Connected profiles folded visually in the sidebar (connections stay open).
+    pub(crate) collapsed_connections: std::collections::BTreeSet<String>,
+    /// Connected `(profile, database)` pairs folded visually in the sidebar (sessions stay open).
+    pub(crate) collapsed_databases: std::collections::BTreeSet<(String, String)>,
+    /// When true, the sidebar lists only connections with an open session.
+    pub(crate) connected_only: bool,
     pub(crate) pending_active: Option<ActiveTab>,
     /// Root focus handle so window-level shortcuts work even with no focused child.
     pub(crate) focus_handle: FocusHandle,
@@ -195,7 +201,7 @@ impl Workspace {
             })
             .collect();
         let next_query = tabs.len() + 1;
-        let tree_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter objects…"));
+        let tree_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter tree…"));
         cx.subscribe(&tree_filter, |this, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.apply_tree_filter(cx);
@@ -214,6 +220,9 @@ impl Workspace {
             pending_activity: session.activity.clone(),
             pending_expanded: session.expanded.clone(),
             collapsed_groups: session.collapsed_groups.iter().cloned().collect(),
+            collapsed_connections: std::collections::BTreeSet::new(),
+            collapsed_databases: std::collections::BTreeSet::new(),
+            connected_only: false,
             dbeaver_offer_pending,
             pending_active: session.active.clone(),
             focus_handle: cx.focus_handle(),
